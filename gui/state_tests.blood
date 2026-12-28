@@ -940,3 +940,52 @@ test "initial HistoryLoaded pins scroll-to-bottom even when sync had events; old
     assert s.timeline_follow_bottom
     assert s.scroll_timeline_to_bottom
 }
+
+test "ToggleTimelineStyle persists and build_message_groups groups sequential same-sender messages" {
+    let s = initial_state()
+    assert !s.prefs.timeline_grouped_cards
+    let acts = reduce(mut s, .ToggleTimelineStyle)
+    assert s.prefs.timeline_grouped_cards
+    assert decode_prefs(encode_prefs(s.prefs)).timeline_grouped_cards
+    let saw_save = false
+    for a in acts {
+        match a {
+            .SavePrefs { prefs_json } => {
+                assert prefs_json.contains("\"timeline_grouped_cards\":true")
+                saw_save = true
+            }
+            _ => ()
+        }
+    }
+    assert saw_save
+
+    let dates: Map<i64, str> = Map.new()
+    dates.insert(1_000, "Today")
+    dates.insert(60_000, "Today")
+    dates.insert(120_000, "Today")
+    dates.insert(600_000, "Today")
+    dates.insert(610_000, "Today")
+    dates.insert(620_000, "Today")
+    dates.insert(630_000, "Yesterday")
+
+    let evs: Vec<matrix_core.TimelineEvent> = [
+        matrix_core.TimelineEvent { event_id: r"$1", sender: "@kephren:ex", origin_server_ts: 1_000, body: "a" }
+        matrix_core.TimelineEvent { event_id: r"$2", sender: "@kephren:ex", origin_server_ts: 60_000, body: "b" }
+        matrix_core.TimelineEvent { event_id: r"$3", sender: "@kephren:ex", origin_server_ts: 120_000, body: "c" }
+        // > 5 min gap breaks group
+        matrix_core.TimelineEvent { event_id: r"$4", sender: "@kephren:ex", origin_server_ts: 600_000, body: "d" }
+        // different sender breaks group
+        matrix_core.TimelineEvent { event_id: r"$5", sender: "@tater:ex", origin_server_ts: 610_000, body: "e" }
+        // reply breaks group even if same sender
+        matrix_core.TimelineEvent { event_id: r"$6", sender: "@tater:ex", origin_server_ts: 620_000, body: "f", reply_to_event_id: .Some(r"$1") }
+        // different date breaks group
+        matrix_core.TimelineEvent { event_id: r"$7", sender: "@tater:ex", origin_server_ts: 630_000, body: "g" }
+    ]
+    let groups = build_message_groups(evs, dates)
+    assert groups.len() == 5
+    assert groups[0].events.len() == 3
+    assert groups[1].events.len() == 1
+    assert groups[2].events.len() == 1
+    assert groups[3].events.len() == 1
+    assert groups[4].events.len() == 1
+}

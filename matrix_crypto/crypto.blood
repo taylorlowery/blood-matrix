@@ -22,6 +22,7 @@ shareable extern service CryptoFfi {
     fn decode_image_rgba(data: [u8], max_w: u32, max_h: u32, mut out_dims: [u32], mut out_rgba: [u8]) -> i64 = "bm_crypto_decode_image_rgba"
     fn format_local_time(ts_ms: i64, use_24h: u32, mut out: [u8]) -> i64 = "bm_crypto_format_local_time"
     fn format_local_date(ts_ms: i64, mut out: [u8]) -> i64 = "bm_crypto_format_local_date"
+    fn render_ui_icon(icon_id: u32, target_size: u32, rgba_color: u32, mut out: [u8]) -> i64 = "bm_crypto_render_ui_icon"
 }
 
 pub struct EncryptedAttachment {
@@ -500,5 +501,19 @@ pub fn format_local_date(ts_ms: i64) -> str needs { CryptoFfi } {
         ""
     } else {
         read_utf8_prefix(buf.view_of(), n.to_u64())
+    }
+}
+
+pub fn render_ui_icon(icon_id: u32, target_size: u32, rgba_color: u32) -> Option<Vec<u8>> needs { CryptoFfi } {
+    if target_size == 0u32 || target_size > 256u32 {
+        return .None
+    }
+    let need = target_size.to_u64() * target_size.to_u64() * 4u64
+    let buf: Vec<u8> = Vec.filled(need, 0u8)
+    let r = CryptoFfi.render_ui_icon(icon_id, target_size, rgba_color, mut buf.items.slice_mut(0, need))
+    if r == need.to_i64() {
+        .Some(move buf)
+    } else {
+        .None
     }
 }

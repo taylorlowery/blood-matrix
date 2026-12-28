@@ -5,7 +5,7 @@ Package {
     ffi: .Some { value: Ffi {
         symbols: ["bm_crypto_*"]
         linux: Link {
-            c_sources: ["emoji_raster.c", "image_decode.c"]
+            c_sources: ["emoji_raster.c", "image_decode.c", "ui_icons.c"]
             c_flags: ["-I/usr/include/freetype2"]
             ld_flags: ["-Lvendor/lib", "-pthread"]
             libs: ["matrix_crypto_ffi", "freetype", "fontconfig", "jpeg", "png16", "webp", "dl", "m"]

@@ -828,6 +828,39 @@ fn preload_emoji_images(
     }
 }
 
+fn upload_one_ui_icon(
+    mut sh: ui.Window,
+    mut state: AppState,
+    name: str,
+    icon_id: u32,
+    rgba_color: u32,
+) needs { ui.WindowHost, matrix_crypto.CryptoFfi } {
+    match matrix_crypto.render_ui_icon(icon_id, 40u32, rgba_color) {
+        .Some(rgba) => {
+            let img = sh.upload_image(rgba.view_of(), 40u64, 40u64)
+            if img != ui.ImageId.none() {
+                let _ = state.ui_icons.insert(name.clone(), img)
+            }
+        }
+        .None => ()
+    }
+}
+
+fn preload_ui_icons(
+    mut sh: ui.Window,
+    mut state: AppState,
+) needs { ui.WindowHost, matrix_crypto.CryptoFfi } {
+    upload_one_ui_icon(mut sh, mut state, "caution", 1u32, 0xDC1F3AFFu32)
+    upload_one_ui_icon(mut sh, mut state, "attach", 2u32, 0x9D8A8EFFu32)
+    upload_one_ui_icon(mut sh, mut state, "attach_hover", 2u32, 0xF2E9E4FFu32)
+    upload_one_ui_icon(mut sh, mut state, "react", 3u32, 0x9D8A8EFFu32)
+    upload_one_ui_icon(mut sh, mut state, "reply", 4u32, 0x9D8A8EFFu32)
+    upload_one_ui_icon(mut sh, mut state, "edit", 5u32, 0x9D8A8EFFu32)
+    upload_one_ui_icon(mut sh, mut state, "delete", 6u32, 0xF25E72FFu32)
+    upload_one_ui_icon(mut sh, mut state, "send_idle", 7u32, 0x9D8A8EFFu32)
+    upload_one_ui_icon(mut sh, mut state, "send_active", 7u32, 0xF2E9E4FFu32)
+}
+
 fn ensure_room_reaction_emojis(
     mut sh: ui.Window,
     mut state: AppState,
@@ -1040,6 +1073,7 @@ pub fn main() -> u8 {
                 defer sh.close()
                 let tried_emojis: Set<str> = Set.new()
                 preload_emoji_images(mut sh, mut start_state, mut tried_emojis)
+                preload_ui_icons(mut sh, mut start_state)
                 let scene = ui.Scene.new<Msg>(1120.0, 740.0)
                 let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
                 let ev_buf: Vec<ui.engine.HostEvent> = Vec.filled(64, empty_ev)

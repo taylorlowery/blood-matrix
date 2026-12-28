@@ -33,6 +33,7 @@ pub struct UserPrefs {
     pub show_read_receipts: bool = true
     pub show_typing_indicators: bool = true
     pub compact_mode: bool = false
+    pub timeline_grouped_cards: bool = false
 }
 
 pub fn encode_prefs(p: UserPrefs) -> str {
@@ -41,7 +42,8 @@ pub fn encode_prefs(p: UserPrefs) -> str {
     let rr = if p.show_read_receipts { "true" } else { "false" }
     let ty = if p.show_typing_indicators { "true" } else { "false" }
     let cm = if p.compact_mode { "true" } else { "false" }
-    "{\"show_timestamps\":$ts,\"use_24h_time\":$h24,\"show_read_receipts\":$rr,\"show_typing_indicators\":$ty,\"compact_mode\":$cm}"
+    let gc = if p.timeline_grouped_cards { "true" } else { "false" }
+    "{\"show_timestamps\":$ts,\"use_24h_time\":$h24,\"show_read_receipts\":$rr,\"show_typing_indicators\":$ty,\"compact_mode\":$cm,\"timeline_grouped_cards\":$gc}"
 }
 
 pub fn decode_prefs(raw: str) -> UserPrefs {
@@ -53,7 +55,63 @@ pub fn decode_prefs(raw: str) -> UserPrefs {
         show_read_receipts: c.bool_or("show_read_receipts", true) ?? true
         show_typing_indicators: c.bool_or("show_typing_indicators", true) ?? true
         compact_mode: c.bool_or("compact_mode", false) ?? false
+        timeline_grouped_cards: c.bool_or("timeline_grouped_cards", false) ?? false
     }
+}
+
+pub struct MessageGroup {
+    pub date_label: str
+    pub events: Vec<matrix_core.TimelineEvent>
+}
+
+pub fn should_group_with_prev(
+    prev: matrix_core.TimelineEvent,
+    cur: matrix_core.TimelineEvent,
+    prev_date: str,
+    cur_date: str,
+) -> bool {
+    if prev.sender != cur.sender || prev_date != cur_date {
+        return false
+    }
+    if prev.redacted || cur.redacted || cur.reply_to_event_id.is_some() {
+        return false
+    }
+    if cur.origin_server_ts == 0 && prev.origin_server_ts == 0 {
+        return true
+    }
+    cur.origin_server_ts >= prev.origin_server_ts && (cur.origin_server_ts - prev.origin_server_ts) <= 300_000
+}
+
+pub fn build_message_groups(
+    timeline: Vec<matrix_core.TimelineEvent>,
+    formatted_dates: Map<i64, str>,
+) -> Vec<MessageGroup> {
+    let groups: Vec<MessageGroup> = []
+    for ev in timeline {
+        let cur_date = match formatted_dates.get_view(ev.origin_server_ts) {
+            .Some(d) => d.to_owned()
+            .None => ""
+        }
+        let grouped = if !groups.is_empty() {
+            let last_g = groups[groups.len() - 1].clone()
+            let prev_ev = last_g.events[last_g.events.len() - 1].clone()
+            should_group_with_prev(prev_ev, ev, last_g.date_label, cur_date)
+        } else {
+            false
+        }
+        if grouped {
+            let gi = groups.len() - 1
+            let g = groups[gi].clone()
+            g.events.push(ev.clone())
+            groups[gi] = move g
+        } else {
+            groups.push(MessageGroup {
+                date_label: cur_date
+                events: [ev.clone()]
+            })
+        }
+    }
+    move groups
 }
 
 @derive(Eq)
@@ -214,6 +272,7 @@ pub enum Msg {
     ToggleReadReceipts
     ToggleTypingIndicators
     ToggleCompactMode
+    ToggleTimelineStyle
     RequestPaste(PasteTarget)
     ClipboardPasted(PasteTarget, str)
     RequestAttachFile
@@ -348,6 +407,7 @@ pub struct AppState {
     pub device_verified: bool = false
     pub backup_auto_tried: bool = false
     pub emoji_images: Map<str, ui.ImageId> = Map.new()
+    pub ui_icons: Map<str, ui.ImageId> = Map.new()
     pub media_images: Map<str, MediaImageRef> = Map.new()
     pub loading_media_urls: Set<str> = Set.new()
     pub failed_media_urls: Set<str> = Set.new()
@@ -1022,6 +1082,10 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         }
         .ToggleCompactMode => {
             s.prefs.compact_mode = !s.prefs.compact_mode
+            actions.push(Action.SavePrefs { prefs_json: encode_prefs(s.prefs) })
+        }
+        .ToggleTimelineStyle => {
+            s.prefs.timeline_grouped_cards = !s.prefs.timeline_grouped_cards
             actions.push(Action.SavePrefs { prefs_json: encode_prefs(s.prefs) })
         }
         .RequestPaste(target) => {

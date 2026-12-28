@@ -338,11 +338,21 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                     v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                         v.row("name_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
                             v.text("name", "$badge_prefix$label", title_st)
-                            if room.is_encrypted {
-                                match s.emoji_images.get_view("🔑") {
-                                    .Some(img_id) => v.image("enc_key", ui.Size { w: 13.0, h: 13.0 }, img_id)
-                                    .None => v.text("enc_key", "🔑", muted_st)
-                                }
+                        }
+                    }
+                    if !room.is_encrypted {
+                        let warn_st = v.style(ui.Style {
+                            color: .Some(p.scarlet_text)
+                            font: ui.Font { size_pt: 12.0 }
+                        })
+                        match s.ui_icons.get_view("caution") {
+                            .Some(img_id) => {
+                                v.image("unenc_warn", ui.Size { w: 14.0, h: 14.0 }, img_id)
+                                v.describe(0u8, "Not encrypted")
+                            }
+                            .None => {
+                                v.text("unenc_warn", "!", warn_st)
+                                v.describe(0u8, "Not encrypted")
                             }
                         }
                     }
@@ -665,11 +675,13 @@ fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
                         let rr_lbl = if s.prefs.show_read_receipts { "Read receipts: ON" } else { "Read receipts: OFF" }
                         let ty_lbl = if s.prefs.show_typing_indicators { "Typing indicators: ON" } else { "Typing indicators: OFF" }
                         let cm_lbl = if s.prefs.compact_mode { "Compact layout: ON" } else { "Compact layout: OFF" }
+                        let tl_lbl = if s.prefs.timeline_grouped_cards { "Timeline style: Soft Grouped Cards" } else { "Timeline style: Clean Stream" }
                         v.button_styled("pref_timestamps", ts_lbl, if s.prefs.show_timestamps { primary_st } else { subtle_st }, .ToggleTimestamps)
                         v.button_styled("pref_24h", h24_lbl, if s.prefs.use_24h_time { primary_st } else { subtle_st }, .Toggle24hTime)
                         v.button_styled("pref_receipts", rr_lbl, if s.prefs.show_read_receipts { primary_st } else { subtle_st }, .ToggleReadReceipts)
                         v.button_styled("pref_typing", ty_lbl, if s.prefs.show_typing_indicators { primary_st } else { subtle_st }, .ToggleTypingIndicators)
                         v.button_styled("pref_compact", cm_lbl, if s.prefs.compact_mode { primary_st } else { subtle_st }, .ToggleCompactMode)
+                        v.button_styled("pref_timeline_style", tl_lbl, if s.prefs.timeline_grouped_cards { primary_st } else { subtle_st }, .ToggleTimelineStyle)
                     }
                 }
             }
@@ -804,11 +816,171 @@ fn draw_rich_text(
     }
 }
 
-fn draw_message(
+fn draw_icon_action_btn(
+    mut v: ui.View<Msg>,
+    key: str,
+    ui_icons: Map<str, ui.ImageId>,
+    icon_name: str,
+    fallback_lbl: str,
+    size_pt: f32,
+    style: ui.StyleId,
+    move msg: Msg,
+    desc: str,
+) {
+    v.row(key, ui.Box { w: .Fixed { pt: 24.0 }, h: .Fixed { pt: 24.0 }, align: .Center, justify: .Center, style }) { mut v =>
+        match ui_icons.get_view(icon_name) {
+            .Some(img_id) => v.image("ico", ui.Size { w: size_pt, h: size_pt }, img_id)
+            .None => v.text("lbl", fallback_lbl, style)
+        }
+    }
+    v.describe(0u8, desc)
+    v.on_click(move msg)
+}
+
+fn draw_hover_actions(
+    mut v: ui.View<Msg>,
+    ev: matrix_core.TimelineEvent,
+    self_id: str,
+    ui_icons: Map<str, ui.ImageId>,
+    p: BloodPalette,
+) {
+    let toolbar_st = v.style(ui.Style {
+        bg: .Some(p.surface_elevated)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(3.0, 1.0)
+    })
+    let btn_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.surface_selected)
+        pressed_bg: .Some(p.border_accent)
+        color: .Some(p.ash_muted)
+        hover_color: .Some(p.bone_text)
+        radius: 4.0
+        text_align: .Some(.Center)
+        font: ui.Font { size_pt: 11.0 }
+    })
+    let del_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.crimson)
+        pressed_bg: .Some(p.crimson_pressed)
+        color: .Some(p.scarlet_text)
+        hover_color: .Some(p.bone_text)
+        radius: 4.0
+        text_align: .Some(.Center)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    v.row("actions", ui.Box { w: .Hug, h: .Fixed { pt: 26.0 }, align: .Center, gap: 2.0, style: toolbar_st }) { mut v =>
+        draw_icon_action_btn(mut v, "react_picker_btn", ui_icons, "react", "+", 15.0, btn_st, .OpenEmojiPicker(ev.event_id.clone()), "React")
+        draw_icon_action_btn(mut v, "reply_btn", ui_icons, "reply", "R", 15.0, btn_st, .StartReply(ev.event_id.clone()), "Reply")
+        if ev.sender == self_id {
+            draw_icon_action_btn(mut v, "edit_btn", ui_icons, "edit", "E", 14.0, btn_st, .StartEdit(ev.event_id.clone()), "Edit")
+            draw_icon_action_btn(mut v, "del_btn", ui_icons, "delete", "×", 14.0, del_st, .Redact(ev.event_id.clone()), "Delete")
+        }
+    }
+}
+
+fn draw_message_body_content(
     room: matrix_core.RoomState,
     ev: matrix_core.TimelineEvent,
     self_id: str,
     emoji_images: Map<str, ui.ImageId>,
+    media_images: Map<str, MediaImageRef>,
+    loading_media_urls: Set<str>,
+    body_st: ui.StyleId,
+    muted_st: ui.StyleId,
+    p: BloodPalette,
+    mut v: ui.View<Msg>,
+) {
+    if ev.redacted {
+        v.text("body", "[Message deleted]", muted_st)
+    } else if ev.encrypted {
+        v.text("body", "Encrypted message (open Settings -> Security to verify)", muted_st)
+    } else if (ev.msgtype == "m.image" || ev.msgtype == "m.sticker") && !ev.media_url.is_empty() {
+        match media_images.get_view(ev.media_url) {
+            .Some(mi) => {
+                v.image("media_img", ui.Size { w: mi.width, h: mi.height }, mi.image)
+                if !ev.body.is_empty() {
+                    v.text("media_cap", ev.body, muted_st)
+                }
+            }
+            .None => {
+                if loading_media_urls.contains(ev.media_url) {
+                    v.text("body", "Loading image: ${ev.body}...", muted_st)
+                } else {
+                    v.text("body", ev.body, body_st)
+                }
+            }
+        }
+    } else if ev.msgtype == "m.file" || ev.msgtype == "m.video" || ev.msgtype == "m.audio" {
+        v.row("file_row", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+            blood_badge(mut v, "file_badge", "FILE", p.chip_bg, p.scarlet_text, p.border_accent)
+            v.text("body", ev.body, body_st)
+        }
+    } else {
+        let clean_body = strip_reply_fallback(ev.body, ev.reply_to_event_id.is_some())
+        let jumbo = is_jumbo_emoji_message(clean_body)
+        draw_rich_text(mut v, "body", clean_body, room, self_id, emoji_images, body_st, 14.0, jumbo, p)
+    }
+}
+
+fn draw_message_extras(
+    room: matrix_core.RoomState,
+    ev: matrix_core.TimelineEvent,
+    self_id: str,
+    emoji_images: Map<str, ui.ImageId>,
+    prefs: UserPrefs,
+    muted_st: ui.StyleId,
+    p: BloodPalette,
+    mut v: ui.View<Msg>,
+) {
+    if !ev.reactions.is_empty() {
+        v.row("reactions", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+            for g in ev.reactions {
+                let count = g.senders.len()
+                let mine = g.senders.contains(self_id)
+                let pill_bg = if mine { p.surface_selected } else { p.chip_bg }
+                let pill_bd = if mine { p.crimson } else { p.border_accent }
+                let pill_fg = if mine { p.bone_text } else { p.ash_muted }
+                blood_emoji_badge(mut v, "rx_${g.key}", emoji_images, g.key, "$count", 15.0, pill_bg, pill_fg, pill_bd)
+                v.on_click(.ToggleReact(ev.event_id.clone(), g.key.clone()))
+            }
+            let add_st = v.style(ui.Style {
+                bg: .Some(p.chip_bg)
+                hover_bg: .Some(p.surface_selected)
+                border: .Some(p.border_accent)
+                border_w: 1.0
+                radius: 10.0
+                color: .Some(p.ash_muted)
+                hover_color: .Some(p.bone_text)
+                pad: ui.Insets.xy(7.0, 2.0)
+                font: ui.Font { size_pt: 11.0 }
+            })
+            v.button_styled("rx_add_btn", "+", add_st, .OpenEmojiPicker(ev.event_id.clone()))
+        }
+    }
+
+    if prefs.show_read_receipts {
+        match room.read_receipts.get_view(ev.event_id) {
+            .Some(readers) => {
+                if !readers.is_empty() {
+                    v.text("receipts", "Seen by ${readers.len()}", muted_st)
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+fn draw_message_line(
+    room: matrix_core.RoomState,
+    ev: matrix_core.TimelineEvent,
+    group_idx: u64,
+    is_head: bool,
+    self_id: str,
+    emoji_images: Map<str, ui.ImageId>,
+    ui_icons: Map<str, ui.ImageId>,
     media_images: Map<str, MediaImageRef>,
     loading_media_urls: Set<str>,
     prefs: UserPrefs,
@@ -816,17 +988,21 @@ fn draw_message(
     mut v: ui.View<Msg>,
 ) {
     let p = blood_palette()
-    let pad_y: f32 = if prefs.compact_mode { 5.0 } else { 9.0 }
+    let row_id = ui.key("chat_root").child("main_pane").child("timeline").child("grp_$group_idx").child("msg_${ev.event_id}")
+    let row_hovered = v.hover_within(row_id)
+    let pad_y: f32 = if is_head {
+        if prefs.compact_mode { 3.0 } else { 5.0 }
+    } else {
+        if prefs.compact_mode { 1.0 } else { 2.0 }
+    }
     let msg_st = v.style(ui.Style {
-        bg: .Some(p.surface)
-        border: .Some(p.border)
-        border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.xy(12.0, pad_y)
+        bg: .Some(if row_hovered { p.surface_elevated } else { ui.Color.clear() })
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, pad_y)
     })
     let sender_st = v.style(ui.Style {
         color: .Some(p.scarlet_text)
-        font: ui.Font { size_pt: 12.0 }
+        font: ui.Font { size_pt: 13.0 }
     })
     let body_st = v.style(ui.Style {
         color: .Some(p.bone_text)
@@ -834,7 +1010,11 @@ fn draw_message(
     })
     let muted_st = v.style(ui.Style {
         color: .Some(p.ash_muted)
-        font: ui.Font { size_pt: 12.0 }
+        font: ui.Font { size_pt: 11.0 }
+    })
+    let gutter_ts_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        font: ui.Font { size_pt: 10.0 }
     })
     let reply_st = v.style(ui.Style {
         bg: .Some(p.surface_selected)
@@ -843,137 +1023,92 @@ fn draw_message(
         radius: 4.0
         pad: ui.Insets.xy(8.0, 4.0)
     })
-    let ghost_st = blood_ghost_btn_style(mut v, p)
-    let danger_st = blood_danger_btn_style(mut v, p)
     let sender_name = matrix_core.sender_display_name(room, ev.sender)
     let sender_av = match room.member_avatars.get_view(ev.sender) {
         .Some(a) => a.to_owned()
         .None => ""
     }
 
-    v.row("msg_${ev.event_id}", ui.Box { gap: 10.0, style: msg_st }) { mut v =>
-        draw_avatar(mut v, "sav", media_images, sender_av, sender_name, ev.sender, 28.0, p)
-        v.col("mcol", ui.Box { w: .Fill, gap: if prefs.compact_mode { 2.0 } else { 4.0 } }) { mut v =>
-            v.row("hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                v.text("sender", sender_name, sender_st)
-                if prefs.show_timestamps {
-                    match formatted_times.get_view(ev.origin_server_ts) {
-                        .Some(t_str) => {
-                            if !t_str.is_empty() {
-                                v.text("ts", t_str.to_owned(), muted_st)
-                            }
-                        }
-                        .None => ()
-                    }
-                }
-                if ev.encrypted {
-                    blood_emoji_badge(mut v, "enc_pill", emoji_images, "🔒", "E2EE", 12.0, p.chip_bg, p.scarlet_text, p.border_accent)
-                }
-                if ev.edited {
-                    v.text("edited", "(edited)", muted_st)
-                }
-            }
-
-            match ev.reply_to_event_id {
-                .Some(parent_id) => {
-                    let snippet = match matrix_core.find_event(room, parent_id) {
-                        .Some(parent) => if parent.redacted {
-                            "[deleted message]"
-                        } else if parent.encrypted {
-                            "[encrypted message]"
-                        } else {
-                            let pbody = clean_plain_preview(strip_reply_fallback(parent.body, parent.reply_to_event_id.is_some()), room)
-                            "${matrix_core.sender_display_name(room, parent.sender)}: $pbody"
-                        }
-                        .None => "In reply to $parent_id"
-                    }
-                    v.row("reply_quote", ui.Box { style: reply_st }) { mut v =>
-                        draw_rich_text(mut v, "reply_txt", snippet, room, self_id, emoji_images, muted_st, 12.0, false, p)
-                    }
-                }
-                .None => ()
-            }
-
-            if ev.redacted {
-                v.text("body", "[Message deleted]", muted_st)
-            } else if ev.encrypted {
-                v.text("body", "Encrypted message (open Settings -> Security to verify)", muted_st)
-            } else if (ev.msgtype == "m.image" || ev.msgtype == "m.sticker") && !ev.media_url.is_empty() {
-                match media_images.get_view(ev.media_url) {
-                    .Some(mi) => {
-                        v.image("media_img", ui.Size { w: mi.width, h: mi.height }, mi.image)
-                        if !ev.body.is_empty() {
-                            v.text("media_cap", ev.body, muted_st)
-                        }
-                    }
-                    .None => {
-                        if loading_media_urls.contains(ev.media_url) {
-                            v.text("body", "Loading image: ${ev.body}...", muted_st)
-                        } else {
-                            v.text("body", ev.body, body_st)
-                        }
-                    }
-                }
-            } else if ev.msgtype == "m.file" || ev.msgtype == "m.video" || ev.msgtype == "m.audio" {
-                v.row("file_row", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
-                    blood_badge(mut v, "file_badge", "FILE", p.chip_bg, p.scarlet_text, p.border_accent)
-                    v.text("body", ev.body, body_st)
-                }
-            } else {
-                let clean_body = strip_reply_fallback(ev.body, ev.reply_to_event_id.is_some())
-                let jumbo = is_jumbo_emoji_message(clean_body)
-                draw_rich_text(mut v, "body", clean_body, room, self_id, emoji_images, body_st, 14.0, jumbo, p)
-            }
-
-            if !ev.reactions.is_empty() {
-                v.row("reactions", ui.Box { w: .Hug, align: .Center, gap: 6.0 }) { mut v =>
-                    for g in ev.reactions {
-                        let count = g.senders.len()
-                        let mine = g.senders.contains(self_id)
-                        let pill_bg = if mine { p.surface_selected } else { p.chip_bg }
-                        let pill_bd = if mine { p.crimson } else { p.border_accent }
-                        let pill_fg = if mine { p.bone_text } else { p.ash_muted }
-                        blood_emoji_badge(mut v, "rx_${g.key}", emoji_images, g.key, "$count", 15.0, pill_bg, pill_fg, pill_bd)
-                        v.on_click(.ToggleReact(ev.event_id.clone(), g.key.clone()))
-                    }
-                    let add_st = v.style(ui.Style {
-                        bg: .Some(p.chip_bg)
-                        hover_bg: .Some(p.surface_selected)
-                        border: .Some(p.border_accent)
-                        border_w: 1.0
-                        radius: 10.0
-                        color: .Some(p.ash_muted)
-                        hover_color: .Some(p.bone_text)
-                        pad: ui.Insets.xy(7.0, 2.0)
-                        font: ui.Font { size_pt: 11.0 }
-                    })
-                    v.button_styled("rx_add_btn", "+", add_st, .OpenEmojiPicker(ev.event_id.clone()))
-                }
-            }
-
-            if prefs.show_read_receipts {
-                match room.read_receipts.get_view(ev.event_id) {
-                    .Some(readers) => {
-                        if !readers.is_empty() {
-                            v.text("receipts", "Seen by ${readers.len()}", muted_st)
+    v.row("msg_${ev.event_id}", ui.Box { align: .Start, gap: 10.0, style: msg_st }) { mut v =>
+        v.col("gutter", ui.Box { w: .Fixed { pt: 36.0 }, align: .Center }) { mut v =>
+            if is_head {
+                draw_avatar(mut v, "sav", media_images, sender_av, sender_name, ev.sender, 30.0, p)
+            } else if row_hovered && prefs.show_timestamps {
+                match formatted_times.get_view(ev.origin_server_ts) {
+                    .Some(t_str) => {
+                        if !t_str.is_empty() {
+                            v.text("gts", t_str.to_owned(), gutter_ts_st)
                         }
                     }
                     .None => ()
                 }
             }
+        }
+        v.col("mcol", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            if is_head {
+                v.row("hdr", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                    v.text("sender", sender_name, sender_st)
+                    if prefs.show_timestamps {
+                        match formatted_times.get_view(ev.origin_server_ts) {
+                            .Some(t_str) => {
+                                if !t_str.is_empty() {
+                                    v.text("ts", t_str.to_owned(), muted_st)
+                                }
+                            }
+                            .None => ()
+                        }
+                    }
+                    if ev.encrypted {
+                        blood_emoji_badge(mut v, "enc_pill", emoji_images, "🔒", "E2EE", 12.0, p.chip_bg, p.scarlet_text, p.border_accent)
+                    }
+                    if ev.edited {
+                        v.text("edited", "(edited)", muted_st)
+                    }
+                    v.col("sp", ui.Box { w: .Fill }) { mut _v => () }
+                    if row_hovered && !ev.redacted && !ev.encrypted {
+                        draw_hover_actions(mut v, ev, self_id, ui_icons, p)
+                    }
+                }
 
-            if !ev.redacted && !ev.encrypted {
-                v.row("actions", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                    v.button_styled("reply_btn", "Reply", ghost_st, .StartReply(ev.event_id.clone()))
-                    v.button_styled("react_picker_btn", "+ React", ghost_st, .OpenEmojiPicker(ev.event_id.clone()))
-                    if ev.sender == self_id {
-                        v.button_styled("edit_btn", "Edit", ghost_st, .StartEdit(ev.event_id.clone()))
-                        v.button_styled("del_btn", "Delete", danger_st, .Redact(ev.event_id.clone()))
+                match ev.reply_to_event_id {
+                    .Some(parent_id) => {
+                        let snippet = match matrix_core.find_event(room, parent_id) {
+                            .Some(parent) => if parent.redacted {
+                                "[deleted message]"
+                            } else if parent.encrypted {
+                                "[encrypted message]"
+                            } else {
+                                let pbody = clean_plain_preview(strip_reply_fallback(parent.body, parent.reply_to_event_id.is_some()), room)
+                                "${matrix_core.sender_display_name(room, parent.sender)}: $pbody"
+                            }
+                            .None => "In reply to $parent_id"
+                        }
+                        v.row("reply_quote", ui.Box { style: reply_st }) { mut v =>
+                            draw_rich_text(mut v, "reply_txt", snippet, room, self_id, emoji_images, muted_st, 12.0, false, p)
+                        }
+                    }
+                    .None => ()
+                }
+
+                draw_message_body_content(room, ev, self_id, emoji_images, media_images, loading_media_urls, body_st, muted_st, p, mut v)
+                draw_message_extras(room, ev, self_id, emoji_images, prefs, muted_st, p, mut v)
+            } else {
+                v.row("cont_row", ui.Box { w: .Fill, align: .Start, gap: 6.0 }) { mut v =>
+                    v.col("body_wrap", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        draw_message_body_content(room, ev, self_id, emoji_images, media_images, loading_media_urls, body_st, muted_st, p, mut v)
+                        if ev.edited {
+                            v.text("edited", "(edited)", muted_st)
+                        }
+                        draw_message_extras(room, ev, self_id, emoji_images, prefs, muted_st, p, mut v)
+                    }
+                    if row_hovered && !ev.redacted && !ev.encrypted {
+                        draw_hover_actions(mut v, ev, self_id, ui_icons, p)
                     }
                 }
             }
         }
     }
+    v.on_click(.PollWorker)
 }
 
 fn draw_emoji_picker(
@@ -1111,13 +1246,6 @@ fn truncate_filename(name: str, max_len: u64) -> str {
 
 fn draw_attach_bar(s: AppState, mut v: ui.View<Msg>) {
     let p = blood_palette()
-    let bar_st = v.style(ui.Style {
-        bg: .Some(p.surface)
-        border: .Some(p.crimson)
-        border_w: 1.0
-        radius: 8.0
-        pad: ui.Insets.all(8.0)
-    })
     let item_st = v.style(ui.Style {
         bg: .Some(p.surface_elevated)
         border: .Some(p.border_accent)
@@ -1136,7 +1264,7 @@ fn draw_attach_bar(s: AppState, mut v: ui.View<Msg>) {
     let rm_st = blood_danger_btn_style(mut v, p)
     let ghost_st = blood_ghost_btn_style(mut v, p)
 
-    v.row("attach_bar", ui.Box { align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+    v.row("attach_bar", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(2.0, 4.0) }) { mut v =>
         for att in s.pending_attachments {
             v.row("att_${att.id}", ui.Box { w: .Hug, align: .Center, gap: 8.0, style: item_st }) { mut v =>
                 match att.preview {
@@ -1179,40 +1307,40 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
         color: .Some(p.ash_muted)
         font: ui.Font { size_pt: 12.0 }
     })
+    let warn_txt_st = v.style(ui.Style {
+        color: .Some(p.scarlet_text)
+        font: ui.Font { size_pt: 12.0 }
+    })
     let err_st = v.style(ui.Style {
         color: .Some(p.scarlet_text)
         font: ui.Font { size_pt: 12.0 }
     })
-    let field_st = v.style(ui.Style {
+    let composer_box_st = v.style(ui.Style {
         bg: .Some(p.surface)
         border: .Some(p.border_accent)
         border_w: 1.0
-        radius: 8.0
+        radius: 12.0
+        pad: ui.Insets.xy(10.0, 6.0)
+    })
+    let composer_field_st = v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        border_w: 0.0
         color: .Some(p.bone_text)
         caret_ink: .Some(p.crimson)
-        pad: ui.Insets.xy(10.0, 8.0)
+        pad: ui.Insets.xy(6.0, 6.0)
+        font: ui.Font { size_pt: 14.0 }
     })
-    let ctx_st = v.style(ui.Style {
-        bg: .Some(p.surface_selected)
-        border: .Some(p.border_accent)
+    let group_card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border)
         border_w: 1.0
-        radius: 6.0
-        pad: ui.Insets.xy(10.0, 5.0)
-    })
-    let composer_send_st = v.style(ui.Style {
-        bg: .Some(p.crimson)
-        hover_bg: .Some(p.crimson_hover)
-        pressed_bg: .Some(p.crimson_pressed)
-        color: .Some(p.bone_text)
-        radius: 8.0
-        pad: ui.Insets.xy(16.0, 0.0)
-        text_align: .Some(.Center)
-        font: ui.Font { size_pt: 13.0 }
+        radius: 10.0
+        pad: ui.Insets.xy(4.0, 5.0)
     })
     let ghost_st = blood_ghost_btn_style(mut v, p)
     let subtle_st = blood_subtle_btn_style(mut v, p)
 
-    v.col("main_pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
+    v.col("main_pane", ui.Box { w: .Fill, h: .Fill, gap: 8.0, style: pane_st }) { mut v =>
         match s.status_error {
             .Some(err) => v.text("status_err", err, err_st)
             .None => ()
@@ -1232,14 +1360,31 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                         let av_url = matrix_core.room_effective_avatar(room)
                         let loading = s.loading_history_rooms.contains(rid)
                         v.col("room_header", ui.Box { gap: 2.0 }) { mut v =>
-                            v.row("room_title_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.row("room_title_row", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
                                 draw_avatar(mut v, "hdr_av", s.media_images, av_url, name, rid, 28.0, p)
                                 v.text("room_name", name, title_st)
-                                if room.is_encrypted {
-                                    match s.emoji_images.get_view("🔑") {
-                                        .Some(img_id) => v.image("hdr_e2ee", ui.Size { w: 16.0, h: 16.0 }, img_id)
-                                        .None => v.text("hdr_e2ee", "🔑", muted_st)
+                                if !room.is_encrypted {
+                                    match s.ui_icons.get_view("caution") {
+                                        .Some(img_id) => {
+                                            v.image("hdr_unenc_warn", ui.Size { w: 15.0, h: 15.0 }, img_id)
+                                            v.describe(0u8, "Not end-to-end encrypted")
+                                        }
+                                        .None => {
+                                            v.text("hdr_unenc_warn", "!", warn_txt_st)
+                                            v.describe(0u8, "Not end-to-end encrypted")
+                                        }
                                     }
+                                }
+                                v.col("hdr_sp", ui.Box { w: .Fill }) { mut _v => () }
+                                if room.is_encrypted {
+                                    let hdr_e2ee = if s.crypto_ready || s.backup_status.is_some() {
+                                        "End-to-end encrypted"
+                                    } else {
+                                        "Initializing E2EE..."
+                                    }
+                                    v.text("hdr_enc_note", hdr_e2ee, muted_st)
+                                } else {
+                                    v.text("hdr_enc_note", "Not encrypted", warn_txt_st)
                                 }
                             }
                             if !room.topic.is_empty() {
@@ -1248,7 +1393,7 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                         }
                         blood_divider(mut v, "hdr_div", p.crimson, 2.0)
 
-                        v.scroll("timeline", ui.Box { h: .Fill, gap: if s.prefs.compact_mode { 4.0 } else { 8.0 } }) { mut v =>
+                        v.scroll("timeline", ui.Box { h: .Fill, gap: if s.prefs.compact_mode { 6.0 } else { 10.0 } }) { mut v =>
                             if room.has_more_history {
                                 let hist_lbl = if loading { "Loading older messages..." } else { "Load older messages" }
                                 v.button_styled("load_older_btn", hist_lbl, subtle_st, .LoadOlderMessages)
@@ -1256,20 +1401,39 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                             if room.timeline.is_empty() && !loading {
                                 v.text("empty_tl", "No messages loaded yet.", muted_st)
                             }
+                            let groups = build_message_groups(room.timeline, s.formatted_dates)
                             let prev_date = ""
                             let date_idx: u64 = 0
-                            for ev in room.timeline {
-                                match s.formatted_dates.get_view(ev.origin_server_ts) {
-                                    .Some(d) => {
-                                        if !d.is_empty() && d != prev_date {
-                                            draw_date_divider(mut v, "date_sep_$date_idx", d.to_owned(), p)
-                                            prev_date = d.to_owned()
-                                            date_idx += 1
-                                        }
-                                    }
-                                    .None => ()
+                            for gi in 0..groups.len() {
+                                let grp = groups[gi].clone()
+                                if !grp.date_label.is_empty() && grp.date_label != prev_date {
+                                    draw_date_divider(mut v, "date_sep_$date_idx", grp.date_label.clone(), p)
+                                    prev_date = grp.date_label.clone()
+                                    date_idx += 1
                                 }
-                                draw_message(room, ev, s.client.user_id, s.emoji_images, s.media_images, s.loading_media_urls, s.prefs, s.formatted_times, mut v)
+                                let gbox = if s.prefs.timeline_grouped_cards {
+                                    ui.Box { gap: 1.0, style: group_card_st }
+                                } else {
+                                    ui.Box { gap: 1.0 }
+                                }
+                                v.col("grp_$gi", gbox) { mut v =>
+                                    for ei in 0..grp.events.len() {
+                                        draw_message_line(
+                                            room,
+                                            grp.events[ei].clone(),
+                                            gi,
+                                            ei == 0,
+                                            s.client.user_id,
+                                            s.emoji_images,
+                                            s.ui_icons,
+                                            s.media_images,
+                                            s.loading_media_urls,
+                                            s.prefs,
+                                            s.formatted_times,
+                                            mut v,
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -1293,93 +1457,116 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                             }
                         }
 
-                        let attach_id = ui.key("chat_root").child("main_pane").child("composer_bar").child("attach_btn")
-                        let attach_hovered = v.hover_within(attach_id)
-
-                        v.row("composer_hint_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                            if attach_hovered {
-                                blood_badge(mut v, "attach_tooltip", "Attach", p.bone_text, p.void_bg, p.crimson)
-                            }
-                            if room.is_encrypted {
-                                let e2ee_msg = if s.backup_status.is_some() {
-                                    "End-to-end encrypted · Ctrl+V to paste images"
-                                } else if s.crypto_ready {
-                                    "End-to-end encrypted — open Settings -> Security · Ctrl+V to paste images"
-                                } else {
-                                    "Initializing E2EE..."
-                                }
-                                v.text("e2ee_note", e2ee_msg, muted_st)
-                            } else {
-                                v.text("paste_hint", "Ctrl+V to paste images", muted_st)
-                            }
-                        }
-
-                        match s.compose_mode {
-                            .Normal => ()
-                            .Reply { event_id } => {
-                                v.row("ctx_bar", ui.Box { align: .Center, gap: 8.0, style: ctx_st }) { mut v =>
-                                    v.text("ctx_lbl", "Replying to $event_id", muted_st)
-                                    v.button_styled("ctx_cancel", "Cancel", ghost_st, .CancelComposeMode)
-                                }
-                            }
-                            .Edit { event_id } => {
-                                v.row("ctx_bar", ui.Box { align: .Center, gap: 8.0, style: ctx_st }) { mut v =>
-                                    v.text("ctx_lbl", "Editing $event_id", muted_st)
-                                    v.button_styled("ctx_cancel", "Cancel", ghost_st, .CancelComposeMode)
-                                }
-                            }
-                        }
-
                         match s.emoji_picker_event_id {
                             .Some(target_eid) => draw_emoji_picker(s, room, target_eid, mut v)
                             .None => ()
                         }
 
-                        if !s.pending_attachments.is_empty() {
-                            draw_attach_bar(s, mut v)
+                        let cbox_id = ui.key("chat_root").child("main_pane").child("composer_box").child("composer_bar")
+                        let attach_hovered = v.hover_within(cbox_id.child("attach_btn"))
+                        let send_hovered = v.hover_within(cbox_id.child("send_btn"))
+
+                        v.row("composer_hint_row", ui.Box { h: .Fixed { pt: 18.0 }, align: .Center, gap: 8.0 }) { mut v =>
+                            v.col("hint_sp", ui.Box { w: .Fill }) { mut _v => () }
+                            if attach_hovered {
+                                blood_badge(mut v, "attach_tooltip", "Attach", p.bone_text, p.void_bg, p.crimson)
+                                v.text("attach_paste_tip", "or Ctrl+V to paste images", muted_st)
+                            } else if send_hovered {
+                                blood_badge(mut v, "send_tooltip", "Send", p.bone_text, p.void_bg, p.crimson)
+                            }
                         }
 
-                        let attach_icon_st = v.style(ui.Style {
-                            bg: .Some(p.surface)
-                            hover_bg: .Some(p.surface_selected)
-                            pressed_bg: .Some(p.border_accent)
-                            border: .Some(p.border_accent)
-                            hover_border: .Some(p.crimson)
-                            border_w: 1.0
-                            radius: 8.0
-                            color: .Some(p.bone_text)
-                            text_align: .Some(.Center)
-                            font: ui.Font { size_pt: 16.0 }
-                        })
-
-                        v.row("composer_bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-                            match s.emoji_images.get_view("📎") {
-                                .Some(img_id) => {
-                                    v.row("attach_btn", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: attach_icon_st }) { mut v =>
-                                        v.image("ico", ui.Size { w: 18.0, h: 18.0 }, img_id)
+                        v.col("composer_box", ui.Box { gap: 4.0, style: composer_box_st }) { mut v =>
+                            match s.compose_mode {
+                                .Normal => ()
+                                .Reply { event_id } => {
+                                    v.row("ctx_bar", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                                        v.text("ctx_lbl", "Replying to $event_id", muted_st)
+                                        v.col("ctx_sp", ui.Box { w: .Fill }) { mut _v => () }
+                                        v.button_styled("ctx_cancel", "Cancel", ghost_st, .CancelComposeMode)
                                     }
-                                    v.describe(0u8, "Attach")
-                                    v.on_click(.RequestAttachFile)
+                                    blood_divider(mut v, "ctx_div", p.border, 1.0)
                                 }
-                                .None => {
-                                    v.button_box("attach_btn", "+", ui.Sizing.Fixed { pt: 36.0 }, ui.Sizing.Fixed { pt: 36.0 }, attach_icon_st, .RequestAttachFile)
-                                    v.describe(0u8, "Attach")
+                                .Edit { event_id } => {
+                                    v.row("ctx_bar", ui.Box { align: .Center, gap: 8.0, pad: ui.Insets.xy(4.0, 2.0) }) { mut v =>
+                                        v.text("ctx_lbl", "Editing $event_id", muted_st)
+                                        v.col("ctx_sp", ui.Box { w: .Fill }) { mut _v => () }
+                                        v.button_styled("ctx_cancel", "Cancel", ghost_st, .CancelComposeMode)
+                                    }
+                                    blood_divider(mut v, "ctx_div", p.border, 1.0)
                                 }
                             }
-                            v.field("composer", "Message", s.composer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 36.0 }, style: field_st }) { move val =>
-                                Msg.ComposerChanged(val)
+
+                            if !s.pending_attachments.is_empty() {
+                                draw_attach_bar(s, mut v)
+                                blood_divider(mut v, "att_div", p.border, 1.0)
                             }
-                            attach_paste_shortcuts(mut v, .Composer)
-                            v.on_key(.Enter, ui.Mods {}, .SubmitComposer)
-                            let send_lbl = if s.sending_attachments {
-                                "Uploading..."
+
+                            let can_send = !s.composer.trim().is_empty() || !s.pending_attachments.is_empty()
+                            let attach_btn_st = v.style(ui.Style {
+                                bg: .Some(ui.Color.clear())
+                                hover_bg: .Some(p.surface_selected)
+                                pressed_bg: .Some(p.border_accent)
+                                color: .Some(p.ash_muted)
+                                hover_color: .Some(p.bone_text)
+                                radius: 8.0
+                                text_align: .Some(.Center)
+                                font: ui.Font { size_pt: 16.0 }
+                            })
+                            let send_btn_st = if can_send {
+                                v.style(ui.Style {
+                                    bg: .Some(p.crimson)
+                                    hover_bg: .Some(p.crimson_hover)
+                                    pressed_bg: .Some(p.crimson_pressed)
+                                    color: .Some(p.bone_text)
+                                    radius: 8.0
+                                    text_align: .Some(.Center)
+                                    font: ui.Font { size_pt: 15.0 }
+                                })
                             } else {
-                                match s.compose_mode {
-                                    .Edit { .. } => "Save"
-                                    _ => "Send"
-                                }
+                                v.style(ui.Style {
+                                    bg: .Some(p.chip_bg)
+                                    hover_bg: .Some(p.surface_selected)
+                                    pressed_bg: .Some(p.border_accent)
+                                    color: .Some(p.ash_muted)
+                                    hover_color: .Some(p.bone_text)
+                                    radius: 8.0
+                                    text_align: .Some(.Center)
+                                    font: ui.Font { size_pt: 15.0 }
+                                })
                             }
-                            v.button_box("send_btn", send_lbl, ui.Sizing.Hug, ui.Sizing.Fixed { pt: 36.0 }, composer_send_st, .SubmitComposer)
+
+                            v.row("composer_bar", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                v.field("composer", "Send a message...", s.composer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 34.0 }, style: composer_field_st }) { move val =>
+                                    Msg.ComposerChanged(val)
+                                }
+                                attach_paste_shortcuts(mut v, .Composer)
+                                v.on_key(.Enter, ui.Mods {}, .SubmitComposer)
+
+                                if s.sending_attachments {
+                                    v.text("uploading_lbl", "Uploading...", muted_st)
+                                }
+
+                                let attach_icon_key = if attach_hovered { "attach_hover" } else { "attach" }
+                                v.row("attach_btn", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: attach_btn_st }) { mut v =>
+                                    match s.ui_icons.get_view(attach_icon_key) {
+                                        .Some(img_id) => v.image("ico", ui.Size { w: 18.0, h: 18.0 }, img_id)
+                                        .None => v.text("lbl", "+", attach_btn_st)
+                                    }
+                                }
+                                v.describe(0u8, "Attach")
+                                v.on_click(.RequestAttachFile)
+
+                                let send_icon_key = if can_send { "send_active" } else { "send_idle" }
+                                v.row("send_btn", ui.Box { w: .Fixed { pt: 32.0 }, h: .Fixed { pt: 32.0 }, align: .Center, justify: .Center, style: send_btn_st }) { mut v =>
+                                    match s.ui_icons.get_view(send_icon_key) {
+                                        .Some(img_id) => v.image("ico", ui.Size { w: 16.0, h: 16.0 }, img_id)
+                                        .None => v.text("lbl", "→", send_btn_st)
+                                    }
+                                }
+                                v.describe(0u8, "Send")
+                                v.on_click(.SubmitComposer)
+                            }
                         }
                     }
                 }

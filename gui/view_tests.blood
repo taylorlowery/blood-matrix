@@ -110,7 +110,7 @@ test "themed chat view renders replies, edits, reactions, receipts, typing, and 
     let w = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let cancel_btn = ui.key("chat_root").child("main_pane").child("ctx_bar").child("ctx_cancel")
+    let cancel_btn = ui.key("chat_root").child("main_pane").child("composer_box").child("ctx_bar").child("ctx_cancel")
     w.input_with(mut s, .Activate { id: cancel_btn }, draw, noop_on)
     assert s.compose_mode == ComposeMode.Normal
 }
@@ -290,6 +290,9 @@ test "settings general, security backup/verify, preferences, and sign out work h
     let compact_btn = sec_body.child("prefs_card").child("pref_compact")
     w5.input_with(mut s, .Activate { id: compact_btn }, draw, noop_on)
     assert s.prefs.compact_mode
+    let style_btn = sec_body.child("prefs_card").child("pref_timeline_style")
+    w5.input_with(mut s, .Activate { id: style_btn }, draw, noop_on)
+    assert s.prefs.timeline_grouped_cards
 }
 
 test "emoji picker opens from message actions, switches category, taps emoji tile, and closes" {
@@ -332,10 +335,19 @@ test "emoji picker opens from message actions, switches category, taps emoji til
     let _ = reduce(mut s, .SyncApplied(rx_sync))
     let sh = ui.FakeShell {}
 
-    // Open picker from message + React button
+    // Hover message row to reveal actions toolbar, then open picker from + React icon button
     let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let open_btn = ui.key("chat_root").child("main_pane").child("timeline").child(r"msg_$m1").child("mcol").child("actions").child("react_picker_btn")
+    let msg_row = ui.key("chat_root").child("main_pane").child("timeline").child("grp_0").child(r"msg_$m1")
+    let open_btn = msg_row.child("mcol").child("hdr").child("actions").child("react_picker_btn")
+    assert w0.rect_of(open_btn).is_none()
+    match w0.rect_of(msg_row) {
+        .Some(r) => {
+            w0.input_with(mut s, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, noop_on)
+            let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
+        }
+        .None => assert false
+    }
     w0.input_with(mut s, .Activate { id: open_btn }, draw, noop_on)
     assert s.emoji_picker_event_id == .Some(r"$m1")
 
@@ -363,7 +375,7 @@ test "emoji picker opens from message actions, switches category, taps emoji til
     // Re-open picker via + pill at end of reaction pills row
     let w3 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w3.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let rx_add_btn = ui.key("chat_root").child("main_pane").child("timeline").child(r"msg_$m1").child("mcol").child("reactions").child("rx_add_btn")
+    let rx_add_btn = msg_row.child("mcol").child("reactions").child("rx_add_btn")
     w3.input_with(mut s, .Activate { id: rx_add_btn }, draw, noop_on)
     assert s.emoji_picker_event_id == .Some(r"$m1")
 }
@@ -418,7 +430,15 @@ test "rich message view renders inline emojis and mention pills headlessly" {
     let sh = ui.FakeShell {}
     let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    let btn = ui.key("chat_root").child("main_pane").child("timeline").child(r"msg_$mn1").child("mcol").child("actions").child("react_picker_btn")
+    let msg_row = ui.key("chat_root").child("main_pane").child("timeline").child("grp_1").child(r"msg_$mn1")
+    match w.rect_of(msg_row) {
+        .Some(r) => {
+            w.input_with(mut s, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, noop_on)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        }
+        .None => assert false
+    }
+    let btn = msg_row.child("mcol").child("hdr").child("actions").child("react_picker_btn")
     w.input_with(mut s, .Activate { id: btn }, draw, noop_on)
     assert s.emoji_picker_event_id == .Some(r"$mn1")
 }
@@ -434,22 +454,23 @@ test "composer attach button, preview strip, remove button, and send work headle
     let _ = reduce(mut s, .SyncApplied(sample_sync()))
     let sh = ui.FakeShell {}
 
-    // Click + Attach fallback button in composer_bar
+    // Click + Attach fallback button inside unified composer_box
     let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let bar = ui.key("chat_root").child("main_pane").child("composer_bar")
+    let cbox = ui.key("chat_root").child("main_pane").child("composer_box")
+    let bar = cbox.child("composer_bar")
     let attach_btn = bar.child("attach_btn")
-    let composer_id = bar.child("composer")
     let send_id = bar.child("send_btn")
     let tip_id = ui.key("chat_root").child("main_pane").child("composer_hint_row").child("attach_tooltip")
     assert w0.rect_of(tip_id).is_none()
 
-    // Exact height parity across attach, composer field, and Send button
-    match (w0.rect_of(attach_btn), w0.rect_of(composer_id), w0.rect_of(send_id)) {
-        (.Some(ra), .Some(rc), .Some(rs)) => {
-            assert ra.h == 36.0
-            assert rc.h == 36.0
-            assert rs.h == 36.0
+    // Exact 32x32 icon button parity inside unified composer
+    match (w0.rect_of(attach_btn), w0.rect_of(send_id)) {
+        (.Some(ra), .Some(rs)) => {
+            assert ra.h == 32.0
+            assert ra.w == 32.0
+            assert rs.h == 32.0
+            assert rs.w == 32.0
         }
         _ => assert false
     }
@@ -464,27 +485,6 @@ test "composer attach button, preview strip, remove button, and send work headle
         .None => assert false
     }
     w0.input_with(mut s, .Activate { id: attach_btn }, draw, noop_on)
-
-    // Also render with uploaded paperclip icon image and check height parity
-    s.emoji_images.insert("📎", ui.ImageId.none())
-    let w_clip = ui.Scene.open<Msg>(512, 1200.0, 760.0)
-    let _ = w_clip.step_with(s, mut sh, ui.OutlineText {}, draw)
-    match (w_clip.rect_of(attach_btn), w_clip.rect_of(composer_id), w_clip.rect_of(send_id)) {
-        (.Some(ra), .Some(rc), .Some(rs)) => {
-            assert ra.h == 36.0
-            assert rc.h == 36.0
-            assert rs.h == 36.0
-        }
-        _ => assert false
-    }
-    match w_clip.rect_of(attach_btn) {
-        .Some(r) => {
-            w_clip.input_with(mut s, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, noop_on)
-            let _ = w_clip.step_with(s, mut sh, ui.OutlineText {}, draw)
-            assert w_clip.rect_of(tip_id).is_some()
-        }
-        .None => assert false
-    }
 
     // Stage an image with thumbnail preview and a PDF file attachment
     let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
@@ -505,10 +505,10 @@ test "composer attach button, preview strip, remove button, and send work headle
     }))
     assert s.pending_attachments.len() == 2
 
-    // Remove first attachment via preview bar × button
+    // Remove first attachment via preview bar × button inside composer_box
     let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let rm1 = ui.key("chat_root").child("main_pane").child("attach_bar").child("att_1").child("rm_att_1")
+    let rm1 = cbox.child("attach_bar").child("att_1").child("rm_att_1")
     w1.input_with(mut s, .Activate { id: rm1 }, draw, noop_on)
     assert s.pending_attachments.len() == 1
     assert s.pending_attachments[0].filename == "notes.pdf"
@@ -516,7 +516,7 @@ test "composer attach button, preview strip, remove button, and send work headle
     // Send remaining attachment via send_btn
     let w2 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let send_btn = ui.key("chat_root").child("main_pane").child("composer_bar").child("send_btn")
+    let send_btn = cbox.child("composer_bar").child("send_btn")
     w2.input_with(mut s, .Activate { id: send_btn }, draw, noop_on)
     assert s.pending_attachments.is_empty()
     assert s.sending_attachments
@@ -579,11 +579,23 @@ test "encrypted key icon, date dividers, and Jump to Latest button render and wo
     assert s.timeline_follow_bottom
     assert s.scroll_timeline_to_bottom
 
-    // Also render with uploaded key icon image
-    s.emoji_images.insert("🔑", ui.ImageId.none())
+    // Also render with uploaded caution icon image on an unencrypted room and verify encrypted room hides it
+    let unenc_sync = r#"{"next_batch":"s2","rooms":{"join":{"!open:example.org":{"state":{"events":[{"type":"m.room.name","content":{"name":"public-lounge"}}]},"timeline":{"events":[]}}}}}"#
+    let _ = reduce(mut s, .SyncApplied(unenc_sync))
+    s.ui_icons.insert("caution", ui.ImageId.none())
     let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let enc_warn = ui.key("chat_root").child("sidebar").child("room_list").child("room_!e:example.org").child("unenc_warn")
+    let open_warn = ui.key("chat_root").child("sidebar").child("room_list").child("room_!open:example.org").child("unenc_warn")
+    assert w1.rect_of(enc_warn).is_none()
+    assert w1.rect_of(open_warn).is_some()
     let room_row = ui.key("chat_root").child("sidebar").child("room_list").child("room_!e:example.org")
     w1.input_with(mut s, .Activate { id: room_row }, draw, noop_on)
     assert s.selected_room == .Some("!e:example.org")
+
+    // Soft Grouped Cards mode also renders cleanly
+    s.prefs.timeline_grouped_cards = true
+    let w2 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
+    assert w2.rect_of(ui.key("chat_root").child("main_pane").child("timeline").child("grp_0")).is_some()
 }
