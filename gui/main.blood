@@ -903,26 +903,46 @@ fn ensure_picker_emojis(
 fn ensure_room_timestamps(
     mut state: AppState,
 ) -> bool needs { matrix_crypto.CryptoFfi } {
-    if !state.prefs.show_timestamps {
-        return false
-    }
     let .Some(rid) = state.selected_room else { return false }
     let .Some(room) = state.client.rooms.get_view(rid) else { return false }
-    let missing: Vec<i64> = []
+    let missing_times: Vec<i64> = []
+    let missing_dates: Vec<i64> = []
     for ev in room.timeline {
-        if ev.origin_server_ts > 0 && state.formatted_times.get_view(ev.origin_server_ts).is_none() {
-            missing.push(ev.origin_server_ts)
+        if ev.origin_server_ts > 0 {
+            if state.prefs.show_timestamps && state.formatted_times.get_view(ev.origin_server_ts).is_none() {
+                missing_times.push(ev.origin_server_ts)
+            }
+            if state.formatted_dates.get_view(ev.origin_server_ts).is_none() {
+                missing_dates.push(ev.origin_server_ts)
+            }
         }
     }
     let added = false
-    for ts in missing {
+    for ts in missing_times {
         let s = matrix_crypto.format_local_time(ts, state.prefs.use_24h_time)
         if !s.is_empty() {
             state.formatted_times.insert(ts, s)
             added = true
         }
     }
+    for ts in missing_dates {
+        let d = matrix_crypto.format_local_date(ts)
+        if !d.is_empty() {
+            state.formatted_dates.insert(ts, d)
+            added = true
+        }
+    }
     added
+}
+
+fn clamp_scroll_i32(v: i64) -> i32 {
+    if v > 1_000_000_000 {
+        1_000_000_000
+    } else if v < -1_000_000_000 {
+        -1_000_000_000
+    } else {
+        v.to_i32()
+    }
 }
 
 fn scroll_timeline_to_bottom_now(
@@ -937,7 +957,7 @@ fn scroll_timeline_to_bottom_now(
     match scene.scroll_range(cx, cy) {
         .Some(sr) => {
             if sr.most > 0.0 {
-                let dy = sr.most + 2000.0
+                let dy = (sr.most - scene.scroll_of(tl_id)) + 5000.0
                 scene.input_with(mut state, ui.Input.Wheel { x: cx, y: cy, dy }, draw) { mut _s, move _msg, move cmds =>
                     move cmds
                 }
@@ -1028,15 +1048,29 @@ pub fn main() -> u8 {
                 let _ = sh.present(mut scene, kind0, scene.wants_frame())
 
                 loop {
-                    let alive = sh.poll_inputs_with(32u64, mut ev_buf.items.slice_mut(0, 64), mut scene, mut start_state, ui.OutlineText {}, draw) { mut s, move msg, move cmds =>
-                        let actions = reduce(mut s, move msg)
-                        let _ = dispatch_actions(actions, act_sink, sync_sink, media_sink)
-                        move cmds
+                    let n = sh.poll_window(32u64, mut ev_buf.items.slice_mut(0, 64), mut scene, ui.OutlineText {})
+                    let alive = true
+                    let saw_user_scroll = false
+                    for i in 0..n {
+                        let ev = ev_buf[i]
+                        if ev.kind == ui.engine.EV_SCROLL {
+                            saw_user_scroll = true
+                            ev.b = clamp_scroll_i32(ev.b.to_i64() * 3)
+                        }
+                        let keep = sh.route_event_with(ev, mut scene, mut start_state, draw) { mut s, move msg, move cmds =>
+                            let actions = reduce(mut s, move msg)
+                            let _ = dispatch_actions(actions, act_sink, sync_sink, media_sink)
+                            move cmds
+                        }
+                        if !keep {
+                            alive = false
+                            break
+                        }
                     }
                     if !alive {
                         break
                     }
-                    if !start_state.scroll_timeline_to_bottom && start_state.screen == Screen.Chat {
+                    if saw_user_scroll && !start_state.scroll_timeline_to_bottom && start_state.screen == Screen.Chat && !start_state.show_settings {
                         let tl_id = ui.key("chat_root").child("main_pane").child("timeline")
                         match scene.rect_of(tl_id) {
                             .Some(r) => {
@@ -1106,11 +1140,30 @@ pub fn main() -> u8 {
                         scene.invalidate()
                     }
                     let kind = scene.step_host_with(start_state, mut sh, draw)
-                    if !start_state.show_settings && start_state.scroll_timeline_to_bottom {
-                        start_state.scroll_timeline_to_bottom = false
-                        match scroll_timeline_to_bottom_now(mut scene, mut start_state, mut sh) {
-                            .Some(k2) => kind = k2
+                    if !start_state.show_settings && start_state.screen == Screen.Chat && (start_state.scroll_timeline_to_bottom || start_state.timeline_follow_bottom) {
+                        let tl_id = ui.key("chat_root").child("main_pane").child("timeline")
+                        let need_pin = false
+                        match scene.rect_of(tl_id) {
+                            .Some(r) => {
+                                match scene.scroll_range(r.x + r.w * 0.5, r.y + r.h * 0.5) {
+                                    .Some(sr) => {
+                                        if sr.most > 0.0 && (start_state.scroll_timeline_to_bottom || scene.scroll_of(tl_id) + 2.0 < sr.most) {
+                                            need_pin = true
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                            }
                             .None => ()
+                        }
+                        if need_pin {
+                            start_state.scroll_timeline_to_bottom = false
+                            match scroll_timeline_to_bottom_now(mut scene, mut start_state, mut sh) {
+                                .Some(k2) => kind = k2
+                                .None => ()
+                            }
+                        } else if start_state.scroll_timeline_to_bottom {
+                            start_state.scroll_timeline_to_bottom = false
                         }
                     }
                     if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {

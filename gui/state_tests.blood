@@ -914,3 +914,29 @@ test "attachment staging, single/multi send, remove, clear, and room reset" {
     let _ = reduce(mut s, .SelectRoom("!dm:example.org"))
     assert s.pending_attachments.is_empty()
 }
+
+test "initial HistoryLoaded pins scroll-to-bottom even when sync had events; older pagination does not; JumpToLatest re-pins" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let _ = reduce(mut s, .SelectRoom("!gen:example.org"))
+    s.scroll_timeline_to_bottom = false
+
+    // Room already has 1 message from /sync, but history_loaded is false -> initial load pins to bottom
+    let page1 = r#"{"start":"s1","end":"s0","chunk":[{"event_id":"$old1","type":"m.room.message","sender":"@bob:example.org","origin_server_ts":50,"content":{"msgtype":"m.text","body":"older 1"}}]}"#
+    let _ = reduce(mut s, .HistoryLoaded("!gen:example.org", page1))
+    assert s.scroll_timeline_to_bottom
+
+    // Second HistoryLoaded (manual "Load older messages") does NOT force scroll to bottom
+    s.scroll_timeline_to_bottom = false
+    let page2 = r#"{"start":"s0","end":"s_init","chunk":[{"event_id":"$old0","type":"m.room.message","sender":"@bob:example.org","origin_server_ts":10,"content":{"msgtype":"m.text","body":"older 0"}}]}"#
+    let _ = reduce(mut s, .HistoryLoaded("!gen:example.org", page2))
+    assert !s.scroll_timeline_to_bottom
+
+    // JumpToLatest restores follow-bottom and schedules scroll
+    s.timeline_follow_bottom = false
+    s.scroll_timeline_to_bottom = false
+    let _ = reduce(mut s, .JumpToLatest)
+    assert s.timeline_follow_bottom
+    assert s.scroll_timeline_to_bottom
+}

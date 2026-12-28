@@ -336,10 +336,15 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                 v.row("room_$rid", ui.Box { align: .Center, gap: 8.0, style: st }) { mut v =>
                     draw_avatar(mut v, "av", s.media_images, av_url, label, rid, 28.0, p)
                     v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
-                        v.text("name", "$badge_prefix$label", title_st)
-                    }
-                    if room.is_encrypted {
-                        blood_badge(mut v, "enc", "E2EE", p.chip_bg, p.scarlet_text, p.border_accent)
+                        v.row("name_row", ui.Box { w: .Fill, align: .Center, gap: 5.0 }) { mut v =>
+                            v.text("name", "$badge_prefix$label", title_st)
+                            if room.is_encrypted {
+                                match s.emoji_images.get_view("🔑") {
+                                    .Some(img_id) => v.image("enc_key", ui.Size { w: 13.0, h: 13.0 }, img_id)
+                                    .None => v.text("enc_key", "🔑", muted_st)
+                                }
+                            }
+                        }
                     }
                     if room.unread_count > 0 {
                         let bg = if room.highlight_count > 0 { p.crimson } else { p.border_accent }
@@ -1155,6 +1160,14 @@ fn draw_attach_bar(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_date_divider(mut v: ui.View<Msg>, key: str, label: str, p: BloodPalette) {
+    v.row(key, ui.Box { w: .Fill, align: .Center, gap: 10.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        blood_divider(mut v, "l", p.border_accent, 1.0)
+        blood_badge(mut v, "lbl", label, p.surface_elevated, p.ash_muted, p.border_accent)
+        blood_divider(mut v, "r", p.border_accent, 1.0)
+    }
+}
+
 fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
     let p = blood_palette()
     let pane_st = v.style(ui.Style { bg: .Some(p.void_bg), pad: ui.Insets.all(14.0) })
@@ -1214,7 +1227,10 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                                 draw_avatar(mut v, "hdr_av", s.media_images, av_url, name, rid, 28.0, p)
                                 v.text("room_name", name, title_st)
                                 if room.is_encrypted {
-                                    blood_emoji_badge(mut v, "hdr_e2ee", s.emoji_images, "🔒", "ENCRYPTED", 13.0, p.chip_bg, p.scarlet_text, p.border_accent)
+                                    match s.emoji_images.get_view("🔑") {
+                                        .Some(img_id) => v.image("hdr_e2ee", ui.Size { w: 16.0, h: 16.0 }, img_id)
+                                        .None => v.text("hdr_e2ee", "🔑", muted_st)
+                                    }
                                 }
                             }
                             if !room.topic.is_empty() {
@@ -1231,8 +1247,26 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                             if room.timeline.is_empty() && !loading {
                                 v.text("empty_tl", "No messages loaded yet.", muted_st)
                             }
+                            let prev_date = ""
+                            let date_idx: u64 = 0
                             for ev in room.timeline {
+                                match s.formatted_dates.get_view(ev.origin_server_ts) {
+                                    .Some(d) => {
+                                        if !d.is_empty() && d != prev_date {
+                                            draw_date_divider(mut v, "date_sep_$date_idx", d.to_owned(), p)
+                                            prev_date = d.to_owned()
+                                            date_idx += 1
+                                        }
+                                    }
+                                    .None => ()
+                                }
                                 draw_message(room, ev, s.client.user_id, s.emoji_images, s.media_images, s.loading_media_urls, s.prefs, s.formatted_times, mut v)
+                            }
+                        }
+
+                        if !s.timeline_follow_bottom && !room.timeline.is_empty() {
+                            v.row("jump_row", ui.Box { align: .Center, justify: .Center }) { mut v =>
+                                v.button_styled("jump_latest_btn", "Jump to Latest", subtle_st, .JumpToLatest)
                             }
                         }
 

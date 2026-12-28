@@ -247,6 +247,7 @@ pub enum Msg {
     HistoryLoaded(str, str)
     HistoryFailed(str, str)
     LoadOlderMessages
+    JumpToLatest
     SelectRoom(str)
     FilterChanged(str)
     ComposerChanged(str)
@@ -333,6 +334,7 @@ pub struct AppState {
     pub saving_device_name: bool = false
     pub prefs: UserPrefs = UserPrefs {}
     pub formatted_times: Map<i64, str> = Map.new()
+    pub formatted_dates: Map<i64, str> = Map.new()
     pub recovery_key: str = ""
     pub show_recovery_key: bool = false
     pub unlocking_backup: bool = false
@@ -764,6 +766,8 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         .BackupUnlocked(imported, total) => {
             s.unlocking_backup = false
             s.backup_error = .None
+            s.formatted_times = Map.new()
+            s.formatted_dates = Map.new()
             s.recovery_key = ""
             s.show_recovery_key = false
             s.show_backup_panel = false
@@ -1179,6 +1183,8 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.devices_error = .None
             s.device_name_input = ""
             s.saving_device_name = false
+            s.formatted_times = Map.new()
+            s.formatted_dates = Map.new()
             s.recovery_key = ""
             s.backup_status = .None
             s.backup_error = .None
@@ -1290,9 +1296,13 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         }
         .HistoryLoaded(room_id, raw_json) => {
             let _ = s.loading_history_rooms.remove(room_id)
-            let was_empty = match s.client.rooms.get_view(room_id) {
-                .Some(r) => r.timeline.is_empty()
+            let was_initial_history = match s.client.rooms.get_view(room_id) {
+                .Some(r) => !r.history_loaded
                 .None => true
+            }
+            let is_selected = match s.selected_room {
+                .Some(sel) => sel == room_id
+                .None => false
             }
             let res = try { matrix_core.apply_messages_json(mut s.client, room_id.clone(), raw_json)? }
             match res {
@@ -1307,7 +1317,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     }
                     maybe_queue_media_for_selected(mut s, mut actions)
                     maybe_queue_avatars(mut s, mut actions)
-                    if was_empty && s.timeline_follow_bottom {
+                    if is_selected && was_initial_history && s.timeline_follow_bottom {
                         s.scroll_timeline_to_bottom = true
                     }
                 }
@@ -1323,6 +1333,10 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                 .Some(rid) => maybe_queue_history(mut s, rid.clone(), true, mut actions)
                 .None => ()
             }
+        }
+        .JumpToLatest => {
+            s.timeline_follow_bottom = true
+            s.scroll_timeline_to_bottom = true
         }
         .SelectRoom(room_id) => {
             s.selected_room = .Some(room_id.clone())

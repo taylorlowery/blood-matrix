@@ -272,3 +272,43 @@ int64_t bm_crypto_format_local_time(int64_t ts_ms, uint32_t use_24h, uint8_t *ou
     memcpy(out, start, n);
     return (int64_t)n;
 }
+
+int64_t bm_crypto_format_local_date(int64_t ts_ms, uint8_t *out, size_t out_cap) {
+    if (!out || out_cap == 0) {
+        return 0;
+    }
+    time_t ev_secs = (time_t)(ts_ms / 1000);
+    time_t now_secs = time(NULL);
+    time_t yest_secs = now_secs - 86400;
+    struct tm ev_tm, now_tm, yest_tm;
+    if (!localtime_r(&ev_secs, &ev_tm) || !localtime_r(&now_secs, &now_tm) || !localtime_r(&yest_secs, &yest_tm)) {
+        return 0;
+    }
+
+    char buf[48];
+    int n = 0;
+    if (ev_tm.tm_year == now_tm.tm_year && ev_tm.tm_yday == now_tm.tm_yday) {
+        n = snprintf(buf, sizeof(buf), "Today");
+    } else if (ev_tm.tm_year == yest_tm.tm_year && ev_tm.tm_yday == yest_tm.tm_yday) {
+        n = snprintf(buf, sizeof(buf), "Yesterday");
+    } else {
+        static const char *wdays[7] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
+        static const char *months[12] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+        const char *wd = (ev_tm.tm_wday >= 0 && ev_tm.tm_wday < 7) ? wdays[ev_tm.tm_wday] : "";
+        const char *mo = (ev_tm.tm_mon >= 0 && ev_tm.tm_mon < 12) ? months[ev_tm.tm_mon] : "";
+        if (ev_tm.tm_year == now_tm.tm_year) {
+            n = snprintf(buf, sizeof(buf), "%s, %s %d", wd, mo, ev_tm.tm_mday);
+        } else {
+            n = snprintf(buf, sizeof(buf), "%s %d, %d", mo, ev_tm.tm_mday, ev_tm.tm_year + 1900);
+        }
+    }
+    if (n <= 0) {
+        return 0;
+    }
+    size_t len = (size_t)n;
+    if (len > out_cap) {
+        len = out_cap;
+    }
+    memcpy(out, buf, len);
+    return (int64_t)len;
+}

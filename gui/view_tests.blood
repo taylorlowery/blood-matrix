@@ -475,3 +475,69 @@ test "composer attach button, preview strip, remove button, and send work headle
     assert s.pending_attachments.is_empty()
     assert s.sending_attachments
 }
+
+test "encrypted key icon, date dividers, and Jump to Latest button render and work headlessly" {
+    let enc_sync = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!e:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.name", "content": {"name": "hobbies | general"}},
+                {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}}
+              ]
+            },
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$d1",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 1000,
+                  "content": {"msgtype": "m.text", "body": "yesterday msg"}
+                },
+                {
+                  "event_id": "$d2",
+                  "type": "m.room.message",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 2000,
+                  "content": {"msgtype": "m.text", "body": "today msg"}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(enc_sync))
+    s.formatted_dates.insert(1000, "Yesterday")
+    s.formatted_dates.insert(2000, "Today")
+    s.timeline_follow_bottom = false
+    s.scroll_timeline_to_bottom = false
+
+    let sh = ui.FakeShell {}
+    let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Key icon fallback renders without error, and Jump to Latest button works
+    let jump_btn = ui.key("chat_root").child("main_pane").child("jump_row").child("jump_latest_btn")
+    w0.input_with(mut s, .Activate { id: jump_btn }, draw, noop_on)
+    assert s.timeline_follow_bottom
+    assert s.scroll_timeline_to_bottom
+
+    // Also render with uploaded key icon image
+    s.emoji_images.insert("🔑", ui.ImageId.none())
+    let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let room_row = ui.key("chat_root").child("sidebar").child("room_list").child("room_!e:example.org")
+    w1.input_with(mut s, .Activate { id: room_row }, draw, noop_on)
+    assert s.selected_room == .Some("!e:example.org")
+}
