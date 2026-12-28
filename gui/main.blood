@@ -861,6 +861,8 @@ fn preload_ui_icons(
     upload_one_ui_icon(mut sh, mut state, "attach", 2u32, 0x9D8A8EFFu32)
     upload_one_ui_icon(mut sh, mut state, "attach_hover", 2u32, 0xF2E9E4FFu32)
     upload_one_ui_icon(mut sh, mut state, "react", 3u32, 0x9D8A8EFFu32)
+    upload_one_ui_icon(mut sh, mut state, "react_hover", 3u32, 0xF2E9E4FFu32)
+    upload_one_ui_icon(mut sh, mut state, "react_active", 3u32, 0xDC1F3AFFu32)
     upload_one_ui_icon(mut sh, mut state, "reply", 4u32, 0x9D8A8EFFu32)
     upload_one_ui_icon(mut sh, mut state, "edit", 5u32, 0x9D8A8EFFu32)
     upload_one_ui_icon(mut sh, mut state, "delete", 6u32, 0xF25E72FFu32)
@@ -913,7 +915,7 @@ fn ensure_picker_emojis(
     mut state: AppState,
     mut tried: Set<str>,
 ) -> bool needs { ui.WindowHost, matrix_crypto.CryptoFfi } {
-    if state.emoji_picker_event_id.is_none() {
+    if !is_emoji_picker_open(state) {
         return false
     }
     let items = filter_emoji_catalog(state.emoji_picker_category, state.emoji_picker_query)

@@ -333,6 +333,8 @@ pub enum Msg {
     CancelComposeMode
     SubmitComposer
     OpenEmojiPicker(str)
+    ToggleComposerEmojiPicker
+    InsertComposerEmoji(str)
     CloseEmojiPicker
     EmojiPickerQueryChanged(str)
     EmojiPickerCategoryChanged(EmojiCategory)
@@ -447,6 +449,7 @@ pub struct AppState {
     pub next_attach_id: u64 = 1
     pub sending_attachments: bool = false
     pub emoji_picker_event_id: Option<str> = .None
+    pub emoji_picker_composer: bool = false
     pub emoji_picker_query: str = ""
     pub emoji_picker_category: EmojiCategory = .All
     pub loading_history_rooms: Set<str> = Set.new()
@@ -456,6 +459,10 @@ pub struct AppState {
 
 pub fn initial_state() -> AppState {
     AppState {}
+}
+
+pub fn is_emoji_picker_open(s: AppState) -> bool {
+    s.emoji_picker_composer || s.emoji_picker_event_id.is_some()
 }
 
 pub fn sas_and_ui_emojis() -> Vec<str> {
@@ -1286,6 +1293,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.sending_attachments = false
             clear_lightbox(mut s)
             s.emoji_picker_event_id = .None
+            s.emoji_picker_composer = false
             s.emoji_picker_query = ""
             s.emoji_picker_category = .All
             s.loading_history_rooms = Set.new()
@@ -1558,6 +1566,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.sending_attachments = false
             clear_lightbox(mut s)
             s.emoji_picker_event_id = .None
+            s.emoji_picker_composer = false
             s.emoji_picker_query = ""
             s.emoji_picker_category = .All
             s.timeline_follow_bottom = true
@@ -1697,6 +1706,10 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                                     }
                                     s.composer = ""
                                     s.compose_mode = .Normal
+                                    if s.emoji_picker_composer {
+                                        s.emoji_picker_composer = false
+                                        s.emoji_picker_query = ""
+                                    }
                                 } else {
                                     let txn = alloc_txn(mut s)
                                     match s.compose_mode {
@@ -1727,6 +1740,10 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                                     }
                                     s.composer = ""
                                     s.compose_mode = .Normal
+                                    if s.emoji_picker_composer {
+                                        s.emoji_picker_composer = false
+                                        s.emoji_picker_query = ""
+                                    }
                                 }
                             }
                             .None => ()
@@ -1743,15 +1760,48 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             }
             if same {
                 s.emoji_picker_event_id = .None
+                s.emoji_picker_composer = false
                 s.emoji_picker_query = ""
             } else {
                 s.emoji_picker_event_id = .Some(event_id)
+                s.emoji_picker_composer = false
                 s.emoji_picker_query = ""
                 s.emoji_picker_category = .All
             }
         }
+        .ToggleComposerEmojiPicker => {
+            if s.emoji_picker_composer {
+                s.emoji_picker_composer = false
+                s.emoji_picker_query = ""
+            } else {
+                s.emoji_picker_composer = true
+                s.emoji_picker_event_id = .None
+                s.emoji_picker_query = ""
+                s.emoji_picker_category = .All
+            }
+        }
+        .InsertComposerEmoji(sym) => {
+            let was_empty = s.composer.is_empty()
+            s.composer.push(sym)
+            if was_empty && !s.composer.is_empty() {
+                match s.session {
+                    .Some(sess) => {
+                        match s.selected_room {
+                            .Some(rid) => actions.push(Action.SendTyping {
+                                session: sess.clone()
+                                room_id: rid.clone()
+                                typing: true
+                            })
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
         .CloseEmojiPicker => {
             s.emoji_picker_event_id = .None
+            s.emoji_picker_composer = false
             s.emoji_picker_query = ""
         }
         .EmojiPickerQueryChanged(q) => {
@@ -1773,7 +1823,33 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                         }
                         queue_toggle_react(mut s, target_eid.clone(), chosen, mut actions)
                     }
-                    .None => ()
+                    .None => {
+                        if s.emoji_picker_composer {
+                            let matches = filter_emoji_catalog(s.emoji_picker_category, q)
+                            let chosen = if !matches.is_empty() {
+                                matches[0].symbol.clone()
+                            } else {
+                                q.clone()
+                            }
+                            let was_empty = s.composer.is_empty()
+                            s.composer.push(chosen)
+                            if was_empty && !s.composer.is_empty() {
+                                match s.session {
+                                    .Some(sess) => {
+                                        match s.selected_room {
+                                            .Some(rid) => actions.push(Action.SendTyping {
+                                                session: sess.clone()
+                                                room_id: rid.clone()
+                                                typing: true
+                                            })
+                                            .None => ()
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

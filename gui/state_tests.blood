@@ -1077,3 +1077,57 @@ test "image lightbox open, zoom clamp, reset, full upload, close, and read recei
     }
     assert saw_lurker_av
 }
+
+test "composer emoji picker toggles, inserts multiple emojis, fires typing, and closes on submit" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let _ = reduce(mut s, .SelectRoom("!gen:example.org"))
+
+    // Reaction picker -> ToggleComposerEmojiPicker clears reaction target
+    let _ = reduce(mut s, .OpenEmojiPicker(r"$m1"))
+    assert s.emoji_picker_event_id == .Some(r"$m1")
+    let _ = reduce(mut s, .ToggleComposerEmojiPicker)
+    assert s.emoji_picker_composer
+    assert s.emoji_picker_event_id.is_none()
+    assert is_emoji_picker_open(s)
+
+    // Inserting first emoji transitions composer empty->non-empty and emits SendTyping
+    let a1 = reduce(mut s, .InsertComposerEmoji("🔥"))
+    assert s.composer == "🔥"
+    assert s.emoji_picker_composer
+    let saw_typing = false
+    for a in a1 {
+        match a {
+            .SendTyping { typing, .. } => if typing { saw_typing = true }
+            _ => ()
+        }
+    }
+    assert saw_typing
+
+    // Inserting second emoji appends without duplicate typing event
+    let a2 = reduce(mut s, .InsertComposerEmoji("🚀"))
+    assert s.composer == "🔥🚀"
+    assert a2.is_empty()
+
+    // SubmitEmojiPickerQuery matches catalog and also supports custom pasted emoji
+    let _ = reduce(mut s, .EmojiPickerQueryChanged("grimacing"))
+    let _ = reduce(mut s, .SubmitEmojiPickerQuery)
+    assert s.composer == "🔥🚀😬"
+    let _ = reduce(mut s, .EmojiPickerQueryChanged("🫖"))
+    let _ = reduce(mut s, .SubmitEmojiPickerQuery)
+    assert s.composer == "🔥🚀😬🫖"
+    assert s.emoji_picker_composer
+
+    // SubmitComposer closes the composer picker
+    let _ = reduce(mut s, .SubmitComposer)
+    assert s.composer.is_empty()
+    assert !s.emoji_picker_composer
+    assert !is_emoji_picker_open(s)
+
+    // Toggling twice opens then closes
+    let _ = reduce(mut s, .ToggleComposerEmojiPicker)
+    assert s.emoji_picker_composer
+    let _ = reduce(mut s, .ToggleComposerEmojiPicker)
+    assert !s.emoji_picker_composer
+}

@@ -735,3 +735,69 @@ test "markdown messages render both raw markdown and Element formatted_body head
     assert w.rect_of(grp.child(r"msg_$md2")).is_some()
     assert w.rect_of(grp.child(r"msg_$md3")).is_some()
 }
+
+test "composer emoji button matches 32x32 parity, shows tooltip, and inserts emojis headlessly" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let sh = ui.FakeShell {}
+
+    let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let bar = ui.key("chat_root").child("main_pane").child("composer_box").child("composer_bar")
+    let emoji_btn = bar.child("emoji_btn")
+    let attach_btn = bar.child("attach_btn")
+    let send_btn = bar.child("send_btn")
+    let tip_id = ui.key("chat_root").child("main_pane").child("composer_hint_row").child("emoji_tooltip")
+
+    match (w0.rect_of(emoji_btn), w0.rect_of(attach_btn), w0.rect_of(send_btn)) {
+        (.Some(re), .Some(ra), .Some(rs)) => {
+            assert re.w == 32.0
+            assert re.h == 32.0
+            assert ra.w == 32.0
+            assert ra.h == 32.0
+            assert rs.w == 32.0
+            assert rs.h == 32.0
+        }
+        _ => assert false
+    }
+
+    // Hovering emoji_btn shows the "Emoji" tooltip
+    assert w0.rect_of(tip_id).is_none()
+    match w0.rect_of(emoji_btn) {
+        .Some(r) => {
+            w0.input_with(mut s, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, noop_on)
+            let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
+            assert w0.rect_of(tip_id).is_some()
+        }
+        .None => assert false
+    }
+
+    // Clicking emoji_btn opens composer emoji picker
+    w0.input_with(mut s, .Activate { id: emoji_btn }, draw, noop_on)
+    assert s.emoji_picker_composer
+    assert s.emoji_picker_event_id.is_none()
+
+    // Filter to grimacing, tap tile twice -> inserts both and keeps picker open
+    let _ = reduce(mut s, .EmojiPickerQueryChanged("grimacing"))
+    let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let picker = ui.key("chat_root").child("main_pane").child("emoji_picker")
+    let tile = picker.child("ep_grid").child("ep_row_0").child("ep_😬")
+    w1.input_with(mut s, .Activate { id: tile }, draw, noop_on)
+    assert s.composer == "😬"
+    assert s.emoji_picker_composer
+    w1.input_with(mut s, .Activate { id: tile }, draw, noop_on)
+    assert s.composer == "😬😬"
+    assert s.emoji_picker_composer
+
+    // Clicking emoji_btn again closes picker
+    w1.input_with(mut s, .Activate { id: emoji_btn }, draw, noop_on)
+    assert !s.emoji_picker_composer
+    assert !is_emoji_picker_open(s)
+}
