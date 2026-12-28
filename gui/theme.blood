@@ -1,0 +1,51 @@
+namespace gui
+
+pub struct BloodPalette {
+    pub void_bg: ui.Color
+    pub surface: ui.Color
+    pub surface_elevated: ui.Color
+    pub surface_selected: ui.Color
+    pub border: ui.Color
+    pub border_accent: ui.Color
+    pub crimson: ui.Color
+    pub crimson_hover: ui.Color
+    pub crimson_pressed: ui.Color
+    pub scarlet_text: ui.Color
+    pub bone_text: ui.Color
+    pub ash_muted: ui.Color
+    pub chip_bg: ui.Color
+}
+
+pub fn blood_palette() -> BloodPalette {
+    BloodPalette {
+        void_bg: ui.Color.srgb(12u8, 9u8, 10u8, 1.0)
+        surface: ui.Color.srgb(22u8, 16u8, 18u8, 1.0)
+        surface_elevated: ui.Color.srgb(31u8, 21u8, 24u8, 1.0)
+        surface_selected: ui.Color.srgb(44u8, 22u8, 27u8, 1.0)
+        border: ui.Color.srgb(52u8, 28u8, 34u8, 1.0)
+        border_accent: ui.Color.srgb(122u8, 31u8, 43u8, 1.0)
+        // Official Blood logo crimson from docs/assets/blood.svg (#dc1f3a)
+        crimson: ui.Color.srgb(220u8, 31u8, 58u8, 1.0)
+        crimson_hover: ui.Color.srgb(240u8, 48u8, 76u8, 1.0)
+        crimson_pressed: ui.Color.srgb(168u8, 20u8, 42u8, 1.0)
+        scarlet_text: ui.Color.srgb(242u8, 94u8, 114u8, 1.0)
+        bone_text: ui.Color.srgb(242u8, 233u8, 228u8, 1.0)
+        ash_muted: ui.Color.srgb(157u8, 138u8, 142u8, 1.0)
+        chip_bg: ui.Color.srgb(38u8, 20u8, 25u8, 1.0)
+    }
+}
+
+pub fn avatar_color(seed: str) -> ui.Color {
+    let h: u64 = 0
+    for i in 0..seed.len() {
+        h = h + seed.byte(i).to_u64() * 31
+    }
+    match h % 6 {
+        0 => ui.Color.srgb(220u8, 31u8, 58u8, 1.0)  // arterial crimson
+        1 => ui.Color.srgb(138u8, 24u8, 46u8, 1.0)  // deep burgundy
+        2 => ui.Color.srgb(176u8, 42u8, 52u8, 1.0)  // burnt garnet
+        3 => ui.Color.srgb(156u8, 52u8, 42u8, 1.0)  // dark rust
+        4 => ui.Color.srgb(122u8, 28u8, 56u8, 1.0)  // plum wine
+        _ => ui.Color.srgb(198u8, 54u8, 74u8, 1.0)  // ember rose
+    }
+}

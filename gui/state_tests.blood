@@ -1,0 +1,203 @@
+namespace gui
+
+fn test_session() -> matrix_core.Session {
+    matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "DEV1"
+        access_token: "tok"
+    }
+}
+
+fn sample_sync() -> str {
+    r#"{
+      "next_batch": "s1",
+      "account_data": {
+        "events": [
+          {"type": "m.direct", "content": {"@bob:example.org": ["!dm:example.org"]}}
+        ]
+      },
+      "rooms": {
+        "join": {
+          "!gen:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.name", "content": {"name": "General"}},
+                {"type": "m.room.topic", "content": {"topic": "Team chat"}}
+              ]
+            },
+            "unread_notifications": {"notification_count": 3, "highlight_count": 1},
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$g1",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 1000,
+                  "content": {"msgtype": "m.text", "body": "Hello team!"}
+                }
+              ]
+            }
+          },
+          "!dm:example.org": {
+            "state": {"events": [{"type": "m.room.name", "content": {"name": "Bob"}}]},
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$d1",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 2000,
+                  "content": {"msgtype": "m.text", "body": "Hey Alice"}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+}
+
+test "initial state starts on login screen and rejects empty submit" {
+    let s = initial_state()
+    assert s.screen == Screen.Login
+    let acts = reduce(mut s, .SubmitLogin)
+    assert acts.is_empty()
+    assert s.login_error.is_some()
+    assert s.screen == Screen.Login
+}
+
+test "valid login submit emits Login action and LoginSucceeded switches to chat" {
+    let s = initial_state()
+    let _ = reduce(mut s, .HomeserverChanged("example.org"))
+    let _ = reduce(mut s, .UsernameChanged("alice"))
+    let _ = reduce(mut s, .PasswordChanged("secret"))
+    let acts = reduce(mut s, .SubmitLogin)
+    assert acts.len() == 1
+    assert s.logging_in
+    match acts[0] {
+        .Login { homeserver, username, password } => {
+            assert homeserver == "example.org"
+            assert username == "alice"
+            assert password == "secret"
+        }
+        _ => assert false
+    }
+
+    let post_acts = reduce(mut s, .LoginSucceeded(test_session()))
+    assert s.screen == Screen.Chat
+    assert !s.logging_in
+    assert s.login_error.is_none()
+    assert s.password == ""
+    assert post_acts.len() == 1
+    match post_acts[0] {
+        .Sync { since, .. } => assert since.is_none()
+        _ => assert false
+    }
+}
+
+test "LoginFailed stays on login and displays error" {
+    let s = initial_state()
+    s.logging_in = true
+    let acts = reduce(mut s, .LoginFailed("Invalid password"))
+    assert acts.is_empty()
+    assert s.screen == Screen.Login
+    assert !s.logging_in
+    assert s.login_error == .Some("Invalid password")
+}
+
+test "SyncApplied updates rooms, auto-selects latest room, and schedules next sync" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let acts = reduce(mut s, .SyncApplied(sample_sync()))
+    assert s.client.rooms.len() == 2
+    assert s.selected_room == .Some("!dm:example.org")
+    assert visible_room_ids(s).len() == 2
+
+    let _ = reduce(mut s, .FilterChanged("gen"))
+    let filtered = visible_room_ids(s)
+    assert filtered.len() == 1
+    assert filtered[0] == "!gen:example.org"
+
+    assert acts.len() >= 1
+    match acts[0] {
+        .Sync { since, .. } => assert since == .Some("s1")
+        _ => assert false
+    }
+}
+
+test "composer supports plain send, reply, and edit flows" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let _ = reduce(mut s, .SelectRoom("!gen:example.org"))
+
+    // Plain send
+    let _ = reduce(mut s, .ComposerChanged("hi"))
+    let a1 = reduce(mut s, .SubmitComposer)
+    assert s.composer == ""
+    assert a1.len() == 1
+    match a1[0] {
+        .SendText { room_id, body, reply_to, .. } => {
+            assert room_id == "!gen:example.org"
+            assert body == "hi"
+            assert reply_to.is_none()
+        }
+        _ => assert false
+    }
+
+    // Reply flow
+    let _ = reduce(mut s, .StartReply(r"$g1"))
+    let _ = reduce(mut s, .ComposerChanged("good point"))
+    let a2 = reduce(mut s, .SubmitComposer)
+    assert s.compose_mode == ComposeMode.Normal
+    match a2[0] {
+        .SendText { reply_to, body, .. } => {
+            assert reply_to == .Some(r"$g1")
+            assert body == "good point"
+        }
+        _ => assert false
+    }
+
+    // Edit flow pre-fills original body
+    let _ = reduce(mut s, .StartEdit(r"$g1"))
+    assert s.composer == "Hello team!"
+    let _ = reduce(mut s, .ComposerChanged("Hello everyone!"))
+    let a3 = reduce(mut s, .SubmitComposer)
+    assert s.compose_mode == ComposeMode.Normal
+    match a3[0] {
+        .EditText { target_event_id, new_body, .. } => {
+            assert target_event_id == r"$g1"
+            assert new_body == "Hello everyone!"
+        }
+        _ => assert false
+    }
+}
+
+test "ToggleReaction and RedactMessage emit corresponding actions" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let _ = reduce(mut s, .SelectRoom("!gen:example.org"))
+
+    let a1 = reduce(mut s, .React(r"$g1", "👍"))
+    assert a1.len() == 1
+    match a1[0] {
+        .SendReaction { room_id, event_id, key, .. } => {
+            assert room_id == "!gen:example.org"
+            assert event_id == r"$g1"
+            assert key == "👍"
+        }
+        _ => assert false
+    }
+
+    let a2 = reduce(mut s, .Redact(r"$g1"))
+    assert a2.len() == 1
+    match a2[0] {
+        .RedactEvent { room_id, event_id, .. } => {
+            assert room_id == "!gen:example.org"
+            assert event_id == r"$g1"
+        }
+        _ => assert false
+    }
+}

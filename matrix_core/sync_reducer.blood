@@ -1,0 +1,380 @@
+namespace matrix_core
+
+fn decode_err(msg: str) -> MatrixError {
+    MatrixError.Decode { detail: msg.clone() }
+}
+
+fn apply_account_data(mut st: ClientState, root: std.json.Cursor) fails { MatrixError } {
+    let ad = root.opt_field("account_data") ?? .None
+    let .Some(ad_cur) = ad else { return }
+    let events_opt = ad_cur.opt_field("events") ?? .None
+    let .Some(events_cur) = events_opt else { return }
+    let cur = events_cur
+    loop {
+        let next = try { cur.next_elem()? } catch {
+            std.json.Bad { .. } => fail decode_err("invalid account_data.events")
+        }
+        let .Some(ev) = next else { break }
+        let kind = ev.str_or("type", "") ?? ""
+        if kind == "m.direct" {
+            let content_opt = ev.opt_field("content") ?? .None
+            let .Some(content_cur) = content_opt else { continue }
+            let next_direct: Set<str> = Set.new()
+            let fc = content_cur
+            loop {
+                let fld = try { fc.next_field()? } catch {
+                    std.json.Bad { .. } => break
+                }
+                let .Some(f) = fld else { break }
+                let arr = f.value
+                loop {
+                    let elem = try { arr.next_elem()? } catch {
+                        std.json.Bad { .. } => break
+                    }
+                    let .Some(rid_cur) = elem else { break }
+                    let rid = try { rid_cur.as_str()? } catch {
+                        std.json.Bad { .. } => continue
+                    }
+                    let _ = next_direct.insert(rid)
+                }
+            }
+            st.direct_room_ids = move next_direct
+        }
+    }
+}
+
+fn apply_state_event(mut room: RoomState, ev: std.json.Cursor) {
+    let kind = (ev.str_or("type", "") ?? "")
+    let content_opt = (ev.opt_field("content") ?? .None)
+    let .Some(content) = content_opt else { return }
+    if kind == "m.room.name" {
+        room.name = content.str_or("name", "") ?? room.name
+    } else if kind == "m.room.topic" {
+        room.topic = content.str_or("topic", "") ?? room.topic
+    }
+}
+
+fn apply_state_events(mut room: RoomState, room_cur: std.json.Cursor) {
+    let st_opt = room_cur.opt_field("state") ?? .None
+    let .Some(st_cur) = st_opt else { return }
+    let evs_opt = st_cur.opt_field("events") ?? .None
+    let .Some(evs_cur) = evs_opt else { return }
+    let cur = evs_cur
+    loop {
+        let next = cur.next_elem() ?? .None
+        let .Some(ev) = next else { break }
+        apply_state_event(mut room, ev)
+    }
+}
+
+fn event_index(room: RoomState, event_id: str) -> Option<u64> {
+    for i in 0..room.timeline.len() {
+        if room.timeline[i].event_id == event_id {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn add_reaction(mut room: RoomState, target_event_id: str, key: str, sender: str) {
+    let .Some(idx) = event_index(room, target_event_id) else { return }
+    let ev = room.timeline[idx].clone()
+    let found: Option<u64> = .None
+    for i in 0..ev.reactions.len() {
+        if ev.reactions[i].key == key {
+            found = .Some(i)
+            break
+        }
+    }
+    match found {
+        .Some(gi) => {
+            if !ev.reactions[gi].senders.contains(sender) {
+                let g = ev.reactions[gi].clone()
+                g.senders.push(sender.clone())
+                ev.reactions[gi] = move g
+            }
+        }
+        .None => {
+            ev.reactions.push(ReactionGroup {
+                key: key.clone()
+                senders: [sender.clone()]
+            })
+        }
+    }
+    room.timeline[idx] = move ev
+}
+
+fn apply_timeline_event(mut room: RoomState, ev: std.json.Cursor) {
+    let kind = ev.str_or("type", "") ?? ""
+    let event_id = ev.str_or("event_id", "") ?? ""
+    let sender = ev.str_or("sender", "") ?? ""
+    let ts = ev.i64_or("origin_server_ts", 0) ?? 0
+    if ts > room.last_event_ts {
+        room.last_event_ts = ts
+    }
+
+    if kind == "m.room.name" || kind == "m.room.topic" {
+        apply_state_event(mut room, ev)
+        return
+    }
+
+    if kind == "m.room.redaction" {
+        let target = ev.str_or("redacts", "") ?? ""
+        if !target.is_empty() {
+            let .Some(idx) = event_index(room, target) else { return }
+            let orig = room.timeline[idx].clone()
+            orig.redacted = true
+            orig.body = ""
+            orig.formatted_body = .None
+            room.timeline[idx] = move orig
+        }
+        return
+    }
+
+    let content_opt = ev.opt_field("content") ?? .None
+    let .Some(content) = content_opt else { return }
+
+    if kind == "m.reaction" {
+        let rel_opt = content.opt_field("m.relates_to") ?? .None
+        let .Some(rel) = rel_opt else { return }
+        let rel_type = rel.str_or("rel_type", "") ?? ""
+        if rel_type == "m.annotation" {
+            let target = rel.str_or("event_id", "") ?? ""
+            let key = rel.str_or("key", "") ?? ""
+            if !target.is_empty() && !key.is_empty() && !sender.is_empty() {
+                add_reaction(mut room, target, key, sender)
+            }
+        }
+        return
+    }
+
+    if kind != "m.room.message" || event_id.is_empty() {
+        return
+    }
+
+    let rel_opt = content.opt_field("m.relates_to") ?? .None
+    let reply_to: Option<str> = .None
+    match rel_opt {
+        .Some(rel) => {
+            let rel_type = rel.str_or("rel_type", "") ?? ""
+            if rel_type == "m.replace" {
+                let target = rel.str_or("event_id", "") ?? ""
+                let new_c_opt = content.opt_field("m.new_content") ?? .None
+                let new_body = match new_c_opt {
+                    .Some(nc) => nc.str_or("body", "") ?? ""
+                    .None => content.str_or("body", "") ?? ""
+                }
+                let new_fmt: Option<str> = match new_c_opt {
+                    .Some(nc) => nc.opt_str("formatted_body") ?? .None
+                    .None => Option<str>.None
+                }
+                let .Some(idx) = event_index(room, target) else { return }
+                let orig = room.timeline[idx].clone()
+                if !orig.redacted {
+                    orig.body = new_body
+                    orig.formatted_body = new_fmt
+                    orig.edited = true
+                    room.timeline[idx] = move orig
+                }
+                return
+            }
+            let in_reply_opt = rel.opt_field("m.in_reply_to") ?? .None
+            match in_reply_opt {
+                .Some(ir) => {
+                    let rid = ir.str_or("event_id", "") ?? ""
+                    if !rid.is_empty() {
+                        reply_to = .Some(rid)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+
+    if event_index(room, event_id).is_some() {
+        return
+    }
+
+    let body = content.str_or("body", "") ?? ""
+    let formatted_body = content.opt_str("formatted_body") ?? .None
+    room.timeline.push(TimelineEvent {
+        event_id
+        sender
+        origin_server_ts: ts
+        body
+        formatted_body
+        reply_to_event_id: reply_to
+    })
+}
+
+fn apply_timeline_events(mut room: RoomState, room_cur: std.json.Cursor) {
+    let tl_opt = room_cur.opt_field("timeline") ?? .None
+    let .Some(tl_cur) = tl_opt else { return }
+    let evs_opt = tl_cur.opt_field("events") ?? .None
+    let .Some(evs_cur) = evs_opt else { return }
+    let cur = evs_cur
+    loop {
+        let next = cur.next_elem() ?? .None
+        let .Some(ev) = next else { break }
+        apply_timeline_event(mut room, ev)
+    }
+}
+
+fn apply_ephemeral_events(mut room: RoomState, room_cur: std.json.Cursor) {
+    let eph_opt = room_cur.opt_field("ephemeral") ?? .None
+    let .Some(eph_cur) = eph_opt else { return }
+    let evs_opt = eph_cur.opt_field("events") ?? .None
+    let .Some(evs_cur) = evs_opt else { return }
+    let cur = evs_cur
+    loop {
+        let next = cur.next_elem() ?? .None
+        let .Some(ev) = next else { break }
+        let kind = ev.str_or("type", "") ?? ""
+        let content_opt = ev.opt_field("content") ?? .None
+        let .Some(content) = content_opt else { continue }
+        if kind == "m.typing" {
+            let users: Vec<str> = []
+            let arr_opt = content.opt_field("user_ids") ?? .None
+            match arr_opt {
+                .Some(arr_in) => {
+                    let arr = arr_in
+                    loop {
+                        let elem = arr.next_elem() ?? .None
+                        let .Some(u_cur) = elem else { break }
+                        let uid = u_cur.as_str() ?? ""
+                        if !uid.is_empty() {
+                            users.push(uid)
+                        }
+                    }
+                }
+                .None => ()
+            }
+            room.typing_users = move users
+        } else if kind == "m.receipt" {
+            let rc = content
+            loop {
+                let fld = rc.next_field() ?? .None
+                let .Some(ev_fld) = fld else { break }
+                let ev_id = ev_fld.key_str() ?? ""
+                if ev_id.is_empty() {
+                    continue
+                }
+                let m_read_opt = ev_fld.value.opt_field("m.read") ?? .None
+                let .Some(m_read) = m_read_opt else { continue }
+                let readers = room.read_receipts.remove(ev_id) ?? []
+                let uc = m_read
+                loop {
+                    let ufld = uc.next_field() ?? .None
+                    let .Some(uf) = ufld else { break }
+                    let uid = uf.key_str() ?? ""
+                    if !uid.is_empty() && !readers.contains(uid) {
+                        readers.push(uid)
+                    }
+                }
+                room.read_receipts.insert(ev_id, move readers)
+            }
+        }
+    }
+}
+
+fn apply_unread(mut room: RoomState, room_cur: std.json.Cursor) {
+    let unread_opt = room_cur.opt_field("unread_notifications") ?? .None
+    let .Some(unread) = unread_opt else { return }
+    let nc = unread.opt_u64("notification_count") ?? .None
+    match nc {
+        .Some(v) => room.unread_count = v
+        .None => ()
+    }
+    let hc = unread.opt_u64("highlight_count") ?? .None
+    match hc {
+        .Some(v) => room.highlight_count = v
+        .None => ()
+    }
+}
+
+pub fn apply_sync_json(mut st: ClientState, raw_json: str) fails { MatrixError } {
+    let bytes = std.bytes.of_str(raw_json)
+    let root = std.json.Cursor.new(bytes.view_of())
+
+    let nb = try { root.opt_str("next_batch")? } catch {
+        std.json.Bad { .. } => fail decode_err("invalid /sync JSON")
+    }
+    match nb {
+        .Some(tok) => st.next_batch = .Some(tok)
+        .None => ()
+    }
+
+    apply_account_data(mut st, root)?
+
+    let rooms_opt = root.opt_field("rooms") ?? .None
+    match rooms_opt {
+        .Some(rooms_cur) => {
+            let join_opt = rooms_cur.opt_field("join") ?? .None
+            match join_opt {
+                .Some(join_in) => {
+                    let join = join_in
+                    loop {
+                        let fld = join.next_field() ?? .None
+                        let .Some(rf) = fld else { break }
+                        let room_id = rf.key_str() ?? ""
+                        if room_id.is_empty() {
+                            continue
+                        }
+                        let room = st.rooms.remove(room_id) ?? RoomState { room_id: room_id.clone() }
+                        apply_state_events(mut room, rf.value)
+                        apply_timeline_events(mut room, rf.value)
+                        apply_ephemeral_events(mut room, rf.value)
+                        apply_unread(mut room, rf.value)
+                        st.rooms.insert(room_id.clone(), move room)
+                    }
+                }
+                .None => ()
+            }
+        }
+        .None => ()
+    }
+
+    // Reconcile m.direct flags on all joined rooms (m.direct may arrive after or with rooms.join).
+    let keys_vec: Vec<str> = []
+    for k in st.rooms.keys_view() {
+        keys_vec.push(k.clone())
+    }
+    for room_id in keys_vec {
+        let .Some(room) = st.rooms.remove(room_id) else { continue }
+        room.is_direct = st.direct_room_ids.contains(room_id)
+        st.rooms.insert(room_id.clone(), move room)
+    }
+}
+
+pub fn sorted_room_ids(st: ClientState) -> Vec<str> {
+    let ids: Vec<str> = []
+    for k in st.rooms.keys_view() {
+        ids.push(k.clone())
+    }
+    // Sort most-recent last_event_ts first, tie-break by room_id ascending.
+    for i in 0..ids.len() {
+        for j in (i + 1)..ids.len() {
+            let a_id = ids[i].clone()
+            let b_id = ids[j].clone()
+            let a_ts = match st.rooms.get_view(a_id) {
+                .Some(r) => r.last_event_ts
+                .None => 0
+            }
+            let b_ts = match st.rooms.get_view(b_id) {
+                .Some(r) => r.last_event_ts
+                .None => 0
+            }
+            let swap = if b_ts != a_ts {
+                b_ts > a_ts
+            } else {
+                b_id < a_id
+            }
+            if swap {
+                ids[i] = b_id
+                ids[j] = a_id
+            }
+        }
+    }
+    ids
+}

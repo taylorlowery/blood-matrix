@@ -1,0 +1,102 @@
+namespace matrix_core
+
+@derive(Eq, Show)
+pub enum MatrixError {
+    InvalidUrl { detail: str }
+    Http { status: u16, errcode: str, message: str }
+    Network { detail: str }
+    Decode { detail: str }
+    MissingField { name: str }
+}
+
+@derive(Eq, Show)
+pub struct Session {
+    pub homeserver: str
+    pub user_id: str
+    pub device_id: str = ""
+    pub access_token: str
+}
+
+@derive(Eq, Show)
+pub struct ReactionGroup {
+    pub key: str
+    pub senders: Vec<str> = []
+}
+
+@derive(Eq, Show)
+pub struct TimelineEvent {
+    pub event_id: str
+    pub sender: str
+    pub origin_server_ts: i64 = 0
+    pub body: str = ""
+    pub formatted_body: Option<str> = .None
+    pub reply_to_event_id: Option<str> = .None
+    pub edited: bool = false
+    pub redacted: bool = false
+    pub reactions: Vec<ReactionGroup> = []
+}
+
+@derive(Eq, Show)
+pub struct RoomState {
+    pub room_id: str
+    pub name: str = ""
+    pub topic: str = ""
+    pub is_direct: bool = false
+    pub unread_count: u64 = 0
+    pub highlight_count: u64 = 0
+    pub last_event_ts: i64 = 0
+    pub timeline: Vec<TimelineEvent> = []
+    pub typing_users: Vec<str> = []
+    pub read_receipts: Map<str, Vec<str>> = Map.new()
+}
+
+pub struct ClientState {
+    pub user_id: str = ""
+    pub next_batch: Option<str> = .None
+    pub direct_room_ids: Set<str> = Set.new()
+    pub rooms: Map<str, RoomState> = Map.new()
+}
+
+pub fn new_client_state(user_id: str) -> ClientState {
+    ClientState {
+        user_id: user_id.clone()
+        next_batch: .None
+        direct_room_ids: Set.new()
+        rooms: Map.new()
+    }
+}
+
+pub fn room_display_name(room: RoomState) -> str {
+    if !room.name.is_empty() {
+        room.name.clone()
+    } else {
+        room.room_id.clone()
+    }
+}
+
+pub fn find_event(room: RoomState, event_id: str) -> Option<TimelineEvent> {
+    for ev in room.timeline {
+        if ev.event_id == event_id {
+            return .Some(ev.clone())
+        }
+    }
+    .None
+}
+
+pub fn reaction_count(ev: TimelineEvent, key: str) -> u64 {
+    for g in ev.reactions {
+        if g.key == key {
+            return g.senders.len()
+        }
+    }
+    0
+}
+
+pub fn has_reaction_from(ev: TimelineEvent, key: str, user_id: str) -> bool {
+    for g in ev.reactions {
+        if g.key == key {
+            return g.senders.contains(user_id)
+        }
+    }
+    false
+}

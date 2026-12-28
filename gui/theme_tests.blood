@@ -1,0 +1,42 @@
+namespace gui
+
+test "blood_palette uses crimson primary matching Blood brand and layered dark surfaces" {
+    let p = blood_palette()
+    assert p.crimson.r > p.crimson.g
+    assert p.crimson.r > p.crimson.b
+    assert p.crimson.r > 0.3
+
+    // Layered dark obsidian -> oxblood surface progression
+    assert p.void_bg.r < p.surface.r
+    assert p.surface.r < p.surface_elevated.r
+    assert p.surface_elevated.r < p.surface_selected.r
+
+    // Bright bone text for contrast on dark obsidian
+    assert p.bone_text.r > 0.7
+    assert p.bone_text.g > 0.6
+    assert p.bone_text.b > 0.6
+
+    // Hover brightens and pressed darkens relative to base crimson
+    assert p.crimson_hover.r > p.crimson.r
+    assert p.crimson_pressed.r < p.crimson.r
+}
+
+test "avatar_color is deterministic, crimson-spectrum, and varies by room id" {
+    let a1 = avatar_color("!gen:example.org")
+    let a2 = avatar_color("!gen:example.org")
+    assert a1.r == a2.r
+    assert a1.g == a2.g
+    assert a1.b == a2.b
+
+    let samples = ["!gen:example.org", "!dm:example.org", "!dev:example.org", "!ops:example.org", "!art:example.org", "!mem:example.org"]
+    let saw_diff = false
+    for s in samples {
+        let c = avatar_color(s)
+        assert c.r > c.g
+        assert c.r > c.b
+        if c.r != a1.r || c.g != a1.g || c.b != a1.b {
+            saw_diff = true
+        }
+    }
+    assert saw_diff
+}

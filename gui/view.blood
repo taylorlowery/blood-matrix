@@ -1,0 +1,481 @@
+namespace gui
+
+fn room_initials(name: str) -> str {
+    let trimmed = name.trim()
+    if trimmed.is_empty() {
+        return "?"
+    }
+    let start: u64 = if trimmed.starts_with("!") || trimmed.starts_with("@") || trimmed.starts_with("#") {
+        1
+    } else {
+        0
+    }
+    if start >= trimmed.len() {
+        return "?"
+    }
+    let end = trimmed.floor_char_boundary(start + 1)
+    if end <= start {
+        trimmed[0..trimmed.floor_char_boundary(1)].clone()
+    } else {
+        trimmed[start..end].clone()
+    }
+}
+
+fn blood_divider(mut v: ui.View<Msg>, key: str, color: ui.Color, height_pt: f32) {
+    let st = v.style(ui.Style { bg: .Some(color) })
+    v.rect(key, ui.Box { w: .Fill, h: .Fixed { pt: height_pt }, style: st })
+}
+
+fn blood_badge(mut v: ui.View<Msg>, key: str, label: str, bg: ui.Color, fg: ui.Color, border: ui.Color) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(fg)
+        font: ui.Font { size_pt: 11.0 }
+    })
+    v.row(key, ui.Box { align: .Center, style: pill_st }) { mut v =>
+        v.text("lbl", label, txt_st)
+    }
+}
+
+fn blood_primary_btn_style(mut v: ui.View<Msg>, p: BloodPalette, disabled: bool) -> ui.StyleId {
+    if disabled {
+        v.style(ui.Style {
+            bg: .Some(p.border_accent)
+            color: .Some(p.ash_muted)
+            radius: 6.0
+            pad: ui.Insets.xy(14.0, 8.0)
+            text_align: .Some(.Center)
+            font: ui.Font { size_pt: 13.0 }
+        })
+    } else {
+        v.style(ui.Style {
+            bg: .Some(p.crimson)
+            hover_bg: .Some(p.crimson_hover)
+            pressed_bg: .Some(p.crimson_pressed)
+            color: .Some(p.bone_text)
+            radius: 6.0
+            pad: ui.Insets.xy(14.0, 8.0)
+            text_align: .Some(.Center)
+            font: ui.Font { size_pt: 13.0 }
+        })
+    }
+}
+
+fn blood_ghost_btn_style(mut v: ui.View<Msg>, p: BloodPalette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(ui.Color.clear())
+        hover_bg: .Some(p.surface_elevated)
+        pressed_bg: .Some(p.surface_selected)
+        color: .Some(p.ash_muted)
+        hover_color: .Some(p.bone_text)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: ui.Font { size_pt: 12.0 }
+    })
+}
+
+fn blood_danger_btn_style(mut v: ui.View<Msg>, p: BloodPalette) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(p.chip_bg)
+        hover_bg: .Some(p.crimson)
+        pressed_bg: .Some(p.crimson_pressed)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        color: .Some(p.scarlet_text)
+        hover_color: .Some(p.bone_text)
+        radius: 5.0
+        pad: ui.Insets.xy(8.0, 3.0)
+        font: ui.Font { size_pt: 12.0 }
+    })
+}
+
+fn draw_login(s: AppState, mut v: ui.View<Msg>) {
+    let p = blood_palette()
+    let root_st = v.style(ui.Style { bg: .Some(p.void_bg), pad: ui.Insets.all(24.0) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(28.0)
+    })
+    let brand_st = v.style(ui.Style {
+        color: .Some(p.crimson)
+        font: ui.Font { size_pt: 22.0 }
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 22.0 }
+    })
+    let sub_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        font: ui.Font { size_pt: 13.0 }
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(p.scarlet_text)
+        font: ui.Font { size_pt: 13.0 }
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.void_bg)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(p.bone_text)
+        caret_ink: .Some(p.crimson)
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let btn_st = blood_primary_btn_style(mut v, p, s.logging_in)
+
+    v.col("login_root", ui.Box { h: .Fill, align: .Center, justify: .Center, style: root_st }) { mut v =>
+        v.col("login_card", ui.Box { w: .Fixed { pt: 400.0 }, gap: 12.0, style: card_st }) { mut v =>
+            blood_divider(mut v, "brand_stripe", p.crimson, 4.0)
+            v.row("brand_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("brand_blood", "BLOOD", brand_st)
+                v.text("brand_sep", "//", sub_st)
+                v.text("title", "MATRIX", title_st)
+            }
+            v.row("tagline_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                blood_badge(mut v, "meme_badge", "ZERO-GC · FULL CRIMSON", p.chip_bg, p.scarlet_text, p.border_accent)
+            }
+            v.text("subtitle", "Connect to your Matrix homeserver", sub_st)
+
+            v.text("hs_lbl", "Homeserver", sub_st)
+            v.field("hs_input", "Homeserver", s.homeserver, ui.FieldSpec { style: field_st }) { move val =>
+                Msg.HomeserverChanged(val)
+            }
+
+            v.text("user_lbl", "Username", sub_st)
+            v.field("user_input", "Username", s.username, ui.FieldSpec { style: field_st }) { move val =>
+                Msg.UsernameChanged(val)
+            }
+
+            v.text("pw_lbl", "Password", sub_st)
+            v.field("pw_input", "Password", s.password, ui.FieldSpec { style: field_st }) { move val =>
+                Msg.PasswordChanged(val)
+            }
+
+            match s.login_error {
+                .Some(err) => v.text("login_err", err, err_st)
+                .None => ()
+            }
+
+            let btn_label = if s.logging_in { "Signing in..." } else { "Sign In" }
+            v.button_styled("login_btn", btn_label, btn_st, .SubmitLogin)
+        }
+    }
+}
+
+fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let p = blood_palette()
+    let side_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border)
+        border_w: 1.0
+        pad: ui.Insets.all(12.0)
+    })
+    let brand_st = v.style(ui.Style {
+        color: .Some(p.crimson)
+        font: ui.Font { size_pt: 16.0 }
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 14.0 }
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.void_bg)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(p.bone_text)
+        caret_ink: .Some(p.crimson)
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let row_st = v.style(ui.Style {
+        radius: 8.0
+        pad: ui.Insets.xy(8.0, 6.0)
+        hover_bg: .Some(p.surface_elevated)
+    })
+    let row_sel_st = v.style(ui.Style {
+        bg: .Some(p.surface_selected)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+
+    v.col("sidebar", ui.Box { w: .Fixed { pt: 268.0 }, h: .Fill, gap: 10.0, style: side_st }) { mut v =>
+        v.row("brand_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("app_title", "BLOOD", brand_st)
+            blood_badge(mut v, "app_pill", "MATRIX", p.chip_bg, p.bone_text, p.border_accent)
+        }
+        v.text("self_user", s.client.user_id, muted_st)
+        v.field("room_filter", "Filter rooms", s.room_filter, ui.FieldSpec { style: field_st }) { move val =>
+            Msg.FilterChanged(val)
+        }
+        blood_divider(mut v, "side_div", p.border_accent, 1.0)
+
+        let ids = visible_room_ids(s)
+        v.scroll("room_list", ui.Box { h: .Fill, gap: 4.0 }) { mut v =>
+            if ids.is_empty() {
+                v.text("no_rooms", "No rooms yet", muted_st)
+            }
+            for rid in ids {
+                let .Some(room) = s.client.rooms.get_view(rid) else { continue }
+                let selected = match s.selected_room {
+                    .Some(sel) => sel == rid
+                    .None => false
+                }
+                let label = matrix_core.room_display_name(room)
+                let badge_prefix = if room.is_direct { "DM · " } else { "# " }
+                let st = if selected { row_sel_st } else { row_st }
+                v.row("room_$rid", ui.Box { align: .Center, gap: 8.0, style: st }) { mut v =>
+                    ui.kit.avatar_initials(
+                        mut v,
+                        "av",
+                        room_initials(label),
+                        28.0,
+                        avatar_color(rid),
+                        p.bone_text,
+                        .Circle,
+                    )
+                    v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+                        v.text("name", "$badge_prefix$label", title_st)
+                    }
+                    if room.unread_count > 0 {
+                        let bg = if room.highlight_count > 0 { p.crimson } else { p.border_accent }
+                        let bd = if room.highlight_count > 0 { p.crimson_hover } else { p.border_accent }
+                        blood_badge(mut v, "unread", "${room.unread_count}", bg, p.bone_text, bd)
+                    }
+                }
+                v.on_click(Msg.SelectRoom(rid.clone()))
+            }
+        }
+    }
+}
+
+fn draw_message(
+    room: matrix_core.RoomState,
+    ev: matrix_core.TimelineEvent,
+    self_id: str,
+    mut v: ui.View<Msg>,
+) {
+    let p = blood_palette()
+    let msg_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.xy(12.0, 9.0)
+    })
+    let sender_st = v.style(ui.Style {
+        color: .Some(p.scarlet_text)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let body_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 14.0 }
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let reply_st = v.style(ui.Style {
+        bg: .Some(p.surface_selected)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let ghost_st = blood_ghost_btn_style(mut v, p)
+    let danger_st = blood_danger_btn_style(mut v, p)
+
+    v.col("msg_${ev.event_id}", ui.Box { gap: 4.0, style: msg_st }) { mut v =>
+        v.row("hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("sender", ev.sender, sender_st)
+            if ev.edited {
+                v.text("edited", "(edited)", muted_st)
+            }
+        }
+
+        match ev.reply_to_event_id {
+            .Some(parent_id) => {
+                let snippet = match matrix_core.find_event(room, parent_id) {
+                    .Some(parent) => if parent.redacted { "[deleted message]" } else { "${parent.sender}: ${parent.body}" }
+                    .None => "In reply to $parent_id"
+                }
+                v.row("reply_quote", ui.Box { style: reply_st }) { mut v =>
+                    v.text("reply_txt", snippet, muted_st)
+                }
+            }
+            .None => ()
+        }
+
+        if ev.redacted {
+            v.text("body", "[Message deleted]", muted_st)
+        } else {
+            v.text("body", ev.body, body_st)
+        }
+
+        if !ev.reactions.is_empty() {
+            v.row("reactions", ui.Box { gap: 6.0 }) { mut v =>
+                for g in ev.reactions {
+                    let count = g.senders.len()
+                    blood_badge(mut v, "rx_${g.key}", "${g.key} $count", p.chip_bg, p.bone_text, p.border_accent)
+                }
+            }
+        }
+
+        match room.read_receipts.get_view(ev.event_id) {
+            .Some(readers) => {
+                if !readers.is_empty() {
+                    v.text("receipts", "Seen by ${readers.len()}", muted_st)
+                }
+            }
+            .None => ()
+        }
+
+        if !ev.redacted {
+            v.row("actions", ui.Box { gap: 6.0 }) { mut v =>
+                v.button_styled("reply_btn", "Reply", ghost_st, .StartReply(ev.event_id.clone()))
+                v.button_styled("react_up", "👍", ghost_st, .React(ev.event_id.clone(), "👍"))
+                v.button_styled("react_heart", "❤️", ghost_st, .React(ev.event_id.clone(), "❤️"))
+                if ev.sender == self_id {
+                    v.button_styled("edit_btn", "Edit", ghost_st, .StartEdit(ev.event_id.clone()))
+                    v.button_styled("del_btn", "Delete", danger_st, .Redact(ev.event_id.clone()))
+                }
+            }
+        }
+    }
+}
+
+fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
+    let p = blood_palette()
+    let pane_st = v.style(ui.Style { bg: .Some(p.void_bg), pad: ui.Insets.all(14.0) })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 17.0 }
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(p.scarlet_text)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 8.0
+        color: .Some(p.bone_text)
+        caret_ink: .Some(p.crimson)
+        pad: ui.Insets.xy(10.0, 8.0)
+    })
+    let ctx_st = v.style(ui.Style {
+        bg: .Some(p.surface_selected)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let send_st = blood_primary_btn_style(mut v, p, false)
+    let ghost_st = blood_ghost_btn_style(mut v, p)
+
+    v.col("main_pane", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: pane_st }) { mut v =>
+        match s.status_error {
+            .Some(err) => v.text("status_err", err, err_st)
+            .None => ()
+        }
+
+        match s.selected_room {
+            .None => {
+                v.col("empty", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v =>
+                    v.text("empty_txt", "Select a room or DM to start chatting", muted_st)
+                }
+            }
+            .Some(rid) => {
+                match s.client.rooms.get_view(rid) {
+                    .None => v.text("missing", "Room not loaded", muted_st)
+                    .Some(room) => {
+                        let name = matrix_core.room_display_name(room)
+                        v.col("room_header", ui.Box { gap: 2.0 }) { mut v =>
+                            v.text("room_name", name, title_st)
+                            if !room.topic.is_empty() {
+                                v.text("room_topic", room.topic, muted_st)
+                            }
+                        }
+                        blood_divider(mut v, "hdr_div", p.crimson, 2.0)
+
+                        v.scroll("timeline", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                            for ev in room.timeline {
+                                draw_message(room, ev, s.client.user_id, mut v)
+                            }
+                        }
+
+                        // Typing indicator (excluding self)
+                        let typers: Vec<str> = []
+                        for u in room.typing_users {
+                            if u != s.client.user_id {
+                                typers.push(u.clone())
+                            }
+                        }
+                        if !typers.is_empty() {
+                            let who = std.text.join(typers, ", ")
+                            v.text("typing", "$who typing...", muted_st)
+                        }
+
+                        match s.compose_mode {
+                            .Normal => ()
+                            .Reply { event_id } => {
+                                v.row("ctx_bar", ui.Box { align: .Center, gap: 8.0, style: ctx_st }) { mut v =>
+                                    v.text("ctx_lbl", "Replying to $event_id", muted_st)
+                                    v.button_styled("ctx_cancel", "Cancel", ghost_st, .CancelComposeMode)
+                                }
+                            }
+                            .Edit { event_id } => {
+                                v.row("ctx_bar", ui.Box { align: .Center, gap: 8.0, style: ctx_st }) { mut v =>
+                                    v.text("ctx_lbl", "Editing $event_id", muted_st)
+                                    v.button_styled("ctx_cancel", "Cancel", ghost_st, .CancelComposeMode)
+                                }
+                            }
+                        }
+
+                        v.row("composer_bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.field("composer", "Message", s.composer, ui.FieldSpec { style: field_st }) { move val =>
+                                Msg.ComposerChanged(val)
+                            }
+                            let send_lbl = match s.compose_mode {
+                                .Edit { .. } => "Save"
+                                _ => "Send"
+                            }
+                            v.button_styled("send_btn", send_lbl, send_st, .SubmitComposer)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn draw(s: AppState, mut v: ui.View<Msg>) {
+    match s.screen {
+        .Login => draw_login(s, mut v)
+        .Chat => {
+            v.row("chat_root", ui.Box { h: .Fill }) { mut v =>
+                draw_sidebar(s, mut v)
+                draw_main_pane(s, mut v)
+            }
+        }
+    }
+}

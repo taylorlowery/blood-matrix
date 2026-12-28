@@ -1,0 +1,158 @@
+namespace gui
+
+fn execute_action(act: Action) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    match act {
+        .Login { homeserver, username, password } => {
+            match matrix_core.live_login(homeserver, username, password) {
+                .Ok(sess) => .Some(Msg.LoginSucceeded(sess))
+                .Err(err) => .Some(Msg.LoginFailed(err))
+            }
+        }
+        .Sync { session, since } => {
+            match matrix_core.live_sync(session, since, 15000) {
+                .Ok(body) => .Some(Msg.SyncApplied(body))
+                .Err(err) => .Some(Msg.SyncFailed(err))
+            }
+        }
+        .SendText { session, room_id, txn_id, body, reply_to } => {
+            match matrix_core.live_send_text(session, room_id, txn_id, body, reply_to) {
+                .Ok(_) => .None
+                .Err(err) => .Some(Msg.StatusMessage("Send failed: $err"))
+            }
+        }
+        .EditText { session, room_id, txn_id, target_event_id, new_body } => {
+            match matrix_core.live_edit_text(session, room_id, txn_id, target_event_id, new_body) {
+                .Ok(_) => .None
+                .Err(err) => .Some(Msg.StatusMessage("Edit failed: $err"))
+            }
+        }
+        .RedactEvent { session, room_id, event_id, txn_id } => {
+            match matrix_core.live_redact_event(session, room_id, event_id, txn_id, "") {
+                .Ok(_) => .None
+                .Err(err) => .Some(Msg.StatusMessage("Delete failed: $err"))
+            }
+        }
+        .SendReaction { session, room_id, txn_id, event_id, key } => {
+            match matrix_core.live_send_reaction(session, room_id, txn_id, event_id, key) {
+                .Ok(_) => .None
+                .Err(err) => .Some(Msg.StatusMessage("Reaction failed: $err"))
+            }
+        }
+        .SendReadReceipt { session, room_id, event_id } => {
+            match matrix_core.live_send_read_receipt(session, room_id, event_id) {
+                .Ok(_) => .None
+                .Err(err) => .Some(Msg.StatusMessage("Read receipt failed: $err"))
+            }
+        }
+        .SendTyping { session, room_id, typing } => {
+            match matrix_core.live_send_typing(session, room_id, typing, 15000) {
+                .Ok(_) => .None
+                .Err(_) => .None
+            }
+        }
+    }
+}
+
+fn dispatch_actions(
+    actions: Vec<Action>,
+    act_sink: view std.sync.Sink<Action>,
+    sync_sink: view std.sync.Sink<Action>,
+) -> bool {
+    let any = false
+    for act in actions {
+        any = true
+        match act {
+            .Sync { .. } => { let _ = sync_sink.try_send(act.clone()) }
+            _ => { let _ = act_sink.try_send(act.clone()) }
+        }
+    }
+    any
+}
+
+fn worker_loop(
+    rx: view std.sync.Channel<Action>,
+    tx: view std.sync.Sink<Msg>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    loop {
+        let act = try { rx.recv()? } catch {
+            std.sync.ChannelClosed {} => break
+        }
+        match execute_action(act) {
+            .Some(follow) => { let _ = tx.try_send(move follow) }
+            .None => ()
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        ui.WindowHost
+        std.sys.Host
+        std.tasks.PoolTasks
+    } {
+        let act_ch = std.sync.Channel.unbounded<Action>()
+        let sync_ch = std.sync.Channel.unbounded<Action>()
+        let res_ch = std.sync.Channel.unbounded<Msg>()
+
+        let act_sink = act_ch.sink()
+        let sync_sink = sync_ch.sink()
+        let res_sink_a = res_ch.sink()
+        let res_sink_b = res_sink_a.share()
+
+        let exit_code: u8 = 0
+        scope {
+            let act_worker = fork {
+                worker_loop(act_ch, res_sink_a)
+            }
+            let sync_worker = fork {
+                worker_loop(sync_ch, res_sink_b)
+            }
+
+            exit_code = ui.run("BLOOD // Matrix", 1120.0, 740.0, initial_state(), draw) { mut s, move msg, move cmds =>
+                let dispatched = false
+                match msg {
+                    .PollWorker => {
+                        s.poll_armed = false
+                        loop {
+                            match res_ch.try_recv() {
+                                .Ok(ev) => {
+                                    let more = reduce(mut s, move ev)
+                                    if dispatch_actions(more, act_sink, sync_sink) {
+                                        dispatched = true
+                                    }
+                                }
+                                .Err(_) => break
+                            }
+                        }
+                    }
+                    other => {
+                        let actions = reduce(mut s, move other)
+                        if dispatch_actions(actions, act_sink, sync_sink) {
+                            dispatched = true
+                        }
+                    }
+                }
+                if !s.poll_armed && (dispatched || s.logging_in || s.screen == Screen.Chat) {
+                    s.poll_armed = true
+                    cmds.after(std.time.millis(50), .PollWorker)
+                }
+                move cmds
+            }
+
+            act_ch.close()
+            sync_ch.close()
+            res_ch.close()
+            std.tasks.Task.cancel(move sync_worker)
+            std.tasks.Task.cancel(move act_worker)
+        }
+
+        std.sync.Sink.release(move res_sink_b)
+        std.sync.Sink.release(move res_sink_a)
+        std.sync.Sink.release(move sync_sink)
+        std.sync.Sink.release(move act_sink)
+        std.sync.Channel.release(move res_ch)
+        std.sync.Channel.release(move sync_ch)
+        std.sync.Channel.release(move act_ch)
+        exit_code
+    }
+}

@@ -1,0 +1,94 @@
+namespace matrix_core
+
+pub fn error_message(err: MatrixError) -> str {
+    match err {
+        .InvalidUrl { detail } => "Invalid URL: $detail"
+        .Http { status, errcode, message } => "HTTP $status ($errcode): $message"
+        .Network { detail } => "Network error: $detail"
+        .Decode { detail } => "Decode error: $detail"
+        .MissingField { name } => "Missing field: $name"
+    }
+}
+
+pub fn live_login(homeserver: str, username: str, password: str) -> Result<Session, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try {
+            let discovered = discover_homeserver(homeserver)?
+            login_password(discovered, username, password)?
+        }
+        match res {
+            .Ok(s) => .Ok(s)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_sync(session: Session, since: Option<str>, timeout_ms: u64) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { sync_once(session, since, timeout_ms)? }
+        match res {
+            .Ok(body) => .Ok(body)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_send_text(session: Session, room_id: str, txn_id: str, body: str, reply_to: Option<str>) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { send_text(session, room_id, txn_id, body, reply_to)? }
+        match res {
+            .Ok(ev_id) => .Ok(ev_id)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_edit_text(session: Session, room_id: str, txn_id: str, target_event_id: str, new_body: str) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { edit_text(session, room_id, txn_id, target_event_id, new_body)? }
+        match res {
+            .Ok(ev_id) => .Ok(ev_id)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_redact_event(session: Session, room_id: str, event_id: str, txn_id: str, reason: str) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { redact_event(session, room_id, event_id, txn_id, reason)? }
+        match res {
+            .Ok(ev_id) => .Ok(ev_id)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_send_reaction(session: Session, room_id: str, txn_id: str, event_id: str, key: str) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { send_reaction(session, room_id, txn_id, event_id, key)? }
+        match res {
+            .Ok(ev_id) => .Ok(ev_id)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_send_typing(session: Session, room_id: str, typing: bool, timeout_ms: u64) -> Result<(), str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { send_typing(session, room_id, typing, timeout_ms)? }
+        match res {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_send_read_receipt(session: Session, room_id: str, event_id: str) -> Result<(), str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { send_read_receipt(session, room_id, event_id)? }
+        match res {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}

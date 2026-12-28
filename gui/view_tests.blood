@@ -1,0 +1,116 @@
+namespace gui
+
+fn noop_on(mut s: AppState, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let _ = reduce(mut s, move msg)
+    move cmds
+}
+
+test "login view renders headlessly and submits error on empty click" {
+    let s = initial_state()
+    let w = ui.Scene.open<Msg>(256, 960.0, 640.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let btn = ui.key("login_root").child("login_card").child("login_btn")
+    w.input_with(mut s, .Activate { id: btn }, draw, noop_on)
+    assert s.login_error.is_some()
+}
+
+test "chat view renders rooms, timeline, reply/edit controls, and reactions headlessly" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let w = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Switch room via room list button
+    let gen_btn = ui.key("chat_root").child("sidebar").child("room_list").child("room_!gen:example.org")
+    w.input_with(mut s, .Activate { id: gen_btn }, draw, noop_on)
+    assert s.selected_room == .Some("!gen:example.org")
+}
+
+test "themed chat view renders replies, edits, reactions, receipts, typing, and compose bar" {
+    let rich_sync = r#"{
+      "next_batch": "s2",
+      "rooms": {
+        "join": {
+          "!blood:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.name", "content": {"name": "Blood Lang"}},
+                {"type": "m.room.topic", "content": {"topic": "Zero GC, full crimson"}}
+              ]
+            },
+            "unread_notifications": {"notification_count": 4, "highlight_count": 2},
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$b1",
+                  "type": "m.room.message",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 100,
+                  "content": {"msgtype": "m.text", "body": "initial thought"}
+                },
+                {
+                  "event_id": "$b1e",
+                  "type": "m.room.message",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 110,
+                  "content": {
+                    "msgtype": "m.text",
+                    "body": "* refined thought",
+                    "m.new_content": {"msgtype": "m.text", "body": "refined thought"},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$b1"}
+                  }
+                },
+                {
+                  "event_id": "$b2",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 120,
+                  "content": {
+                    "msgtype": "m.text",
+                    "body": "crimson looks great",
+                    "m.relates_to": {"m.in_reply_to": {"event_id": "$b1"}}
+                  }
+                },
+                {
+                  "event_id": "$rx1",
+                  "type": "m.reaction",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 125,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$b2", "key": "🩸"}}
+                }
+              ]
+            },
+            "ephemeral": {
+              "events": [
+                {"type": "m.typing", "content": {"user_ids": ["@bob:example.org"]}},
+                {"type": "m.receipt", "content": {"$b2": {"m.read": {"@alice:example.org": {"ts": 130}}}}}
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(rich_sync))
+    let _ = reduce(mut s, .StartReply(r"$b2"))
+    let w = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let cancel_btn = ui.key("chat_root").child("main_pane").child("ctx_bar").child("ctx_cancel")
+    w.input_with(mut s, .Activate { id: cancel_btn }, draw, noop_on)
+    assert s.compose_mode == ComposeMode.Normal
+}

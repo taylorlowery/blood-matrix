@@ -1,0 +1,352 @@
+namespace gui
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Login
+    Chat
+}
+
+@derive(Eq)
+pub enum ComposeMode {
+    Normal
+    Reply { event_id: str }
+    Edit { event_id: str }
+}
+
+pub enum Msg {
+    HomeserverChanged(str)
+    UsernameChanged(str)
+    PasswordChanged(str)
+    SubmitLogin
+    LoginSucceeded(matrix_core.Session)
+    LoginFailed(str)
+    SyncApplied(str)
+    SyncFailed(str)
+    SelectRoom(str)
+    FilterChanged(str)
+    ComposerChanged(str)
+    StartReply(str)
+    StartEdit(str)
+    CancelComposeMode
+    SubmitComposer
+    React(str, str)
+    Redact(str)
+    StatusMessage(str)
+    PollWorker
+}
+
+pub enum Action {
+    Login { homeserver: str, username: str, password: str }
+    Sync { session: matrix_core.Session, since: Option<str> }
+    SendText { session: matrix_core.Session, room_id: str, txn_id: str, body: str, reply_to: Option<str> }
+    EditText { session: matrix_core.Session, room_id: str, txn_id: str, target_event_id: str, new_body: str }
+    RedactEvent { session: matrix_core.Session, room_id: str, event_id: str, txn_id: str }
+    SendReaction { session: matrix_core.Session, room_id: str, txn_id: str, event_id: str, key: str }
+    SendReadReceipt { session: matrix_core.Session, room_id: str, event_id: str }
+    SendTyping { session: matrix_core.Session, room_id: str, typing: bool }
+}
+
+pub struct AppState {
+    pub screen: Screen = .Login
+    pub homeserver: str = ""
+    pub username: str = ""
+    pub password: str = ""
+    pub logging_in: bool = false
+    pub login_error: Option<str> = .None
+    pub status_error: Option<str> = .None
+    pub session: Option<matrix_core.Session> = .None
+    pub client: matrix_core.ClientState = matrix_core.new_client_state("")
+    pub selected_room: Option<str> = .None
+    pub room_filter: str = ""
+    pub composer: str = ""
+    pub compose_mode: ComposeMode = .Normal
+    pub next_txn: u64 = 1
+    pub poll_armed: bool = false
+}
+
+pub fn initial_state() -> AppState {
+    AppState {}
+}
+
+fn alloc_txn(mut s: AppState) -> str {
+    let n = s.next_txn
+    s.next_txn += 1
+    "bm_$n"
+}
+
+pub fn visible_room_ids(s: AppState) -> Vec<str> {
+    let all = matrix_core.sorted_room_ids(s.client)
+    let q = s.room_filter.trim()
+    if q.is_empty() {
+        return all
+    }
+    let out: Vec<str> = []
+    for rid in all {
+        let .Some(room) = s.client.rooms.get_view(rid) else { continue }
+        let label = matrix_core.room_display_name(room)
+        if contains_ascii_ci(label, q) || contains_ascii_ci(rid, q) {
+            out.push(rid.clone())
+        }
+    }
+    out
+}
+
+fn lower_ascii_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn contains_ascii_ci(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if needle.len() > haystack.len() {
+        return false
+    }
+    let max_start = haystack.len() - needle.len()
+    for i in 0..=max_start {
+        let matched: bool = true
+        for j in 0..needle.len() {
+            if lower_ascii_byte(haystack.byte(i + j)) != lower_ascii_byte(needle.byte(j)) {
+                matched = false
+                break
+            }
+        }
+        if matched {
+            return true
+        }
+    }
+    false
+}
+
+pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
+    let actions: Vec<Action> = []
+    match msg {
+        .HomeserverChanged(v) => {
+            s.homeserver = v
+            s.login_error = .None
+        }
+        .UsernameChanged(v) => {
+            s.username = v
+            s.login_error = .None
+        }
+        .PasswordChanged(v) => {
+            s.password = v
+            s.login_error = .None
+        }
+        .SubmitLogin => {
+            let hs = s.homeserver.trim()
+            let user = s.username.trim()
+            if hs.is_empty() || user.is_empty() || s.password.is_empty() {
+                s.login_error = .Some("Enter homeserver, username, and password.")
+            } else if !s.logging_in {
+                s.logging_in = true
+                s.login_error = .None
+                actions.push(Action.Login {
+                    homeserver: hs.clone()
+                    username: user.clone()
+                    password: s.password.clone()
+                })
+            }
+        }
+        .LoginSucceeded(sess) => {
+            s.logging_in = false
+            s.login_error = .None
+            s.status_error = .None
+            s.password = ""
+            s.client = matrix_core.new_client_state(sess.user_id)
+            s.session = .Some(sess.clone())
+            s.screen = Screen.Chat
+            actions.push(Action.Sync { session: sess, since: .None })
+        }
+        .LoginFailed(err) => {
+            s.logging_in = false
+            s.login_error = .Some(err)
+            s.screen = Screen.Login
+        }
+        .SyncApplied(raw_json) => {
+            let res = try { matrix_core.apply_sync_json(mut s.client, raw_json)? }
+            match res {
+                .Ok(_) => {
+                    s.status_error = .None
+                    if s.selected_room.is_none() {
+                        let ordered = matrix_core.sorted_room_ids(s.client)
+                        if !ordered.is_empty() {
+                            s.selected_room = .Some(ordered[0].clone())
+                        }
+                    }
+                }
+                .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
+            }
+            match s.session {
+                .Some(sess) => actions.push(Action.Sync {
+                    session: sess.clone()
+                    since: s.client.next_batch.clone()
+                })
+                .None => ()
+            }
+        }
+        .SyncFailed(err) => {
+            s.status_error = .Some(err)
+            match s.session {
+                .Some(sess) => actions.push(Action.Sync {
+                    session: sess.clone()
+                    since: s.client.next_batch.clone()
+                })
+                .None => ()
+            }
+        }
+        .SelectRoom(room_id) => {
+            s.selected_room = .Some(room_id.clone())
+            s.compose_mode = .Normal
+            match s.session {
+                .Some(sess) => {
+                    match s.client.rooms.get_view(room_id) {
+                        .Some(room) => {
+                            if !room.timeline.is_empty() {
+                                let last_ev = room.timeline[room.timeline.len() - 1].event_id.clone()
+                                actions.push(Action.SendReadReceipt {
+                                    session: sess.clone()
+                                    room_id: room_id.clone()
+                                    event_id: last_ev
+                                })
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        .FilterChanged(q) => s.room_filter = q
+        .ComposerChanged(text) => {
+            let was_empty = s.composer.is_empty()
+            s.composer = text
+            let is_empty = s.composer.is_empty()
+            if was_empty != is_empty {
+                match s.session {
+                    .Some(sess) => {
+                        match s.selected_room {
+                            .Some(rid) => actions.push(Action.SendTyping {
+                                session: sess.clone()
+                                room_id: rid.clone()
+                                typing: !is_empty
+                            })
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .StartReply(event_id) => {
+            s.compose_mode = .Reply { event_id }
+        }
+        .StartEdit(event_id) => {
+            s.compose_mode = .Edit { event_id: event_id.clone() }
+            match s.selected_room {
+                .Some(rid) => {
+                    match s.client.rooms.get_view(rid) {
+                        .Some(room) => {
+                            match matrix_core.find_event(room, event_id) {
+                                .Some(ev) => s.composer = ev.body
+                                .None => ()
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        .CancelComposeMode => {
+            s.compose_mode = .Normal
+        }
+        .SubmitComposer => {
+            let text = s.composer.trim()
+            if !text.is_empty() {
+                match s.session {
+                    .Some(sess) => {
+                        match s.selected_room {
+                            .Some(rid) => {
+                                let txn = alloc_txn(mut s)
+                                match s.compose_mode {
+                                    .Normal => actions.push(Action.SendText {
+                                        session: sess.clone()
+                                        room_id: rid.clone()
+                                        txn_id: txn
+                                        body: text.clone()
+                                        reply_to: .None
+                                    })
+                                    .Reply { event_id } => actions.push(Action.SendText {
+                                        session: sess.clone()
+                                        room_id: rid.clone()
+                                        txn_id: txn
+                                        body: text.clone()
+                                        reply_to: .Some(event_id.clone())
+                                    })
+                                    .Edit { event_id } => actions.push(Action.EditText {
+                                        session: sess.clone()
+                                        room_id: rid.clone()
+                                        txn_id: txn
+                                        target_event_id: event_id.clone()
+                                        new_body: text.clone()
+                                    })
+                                }
+                                s.composer = ""
+                                s.compose_mode = .Normal
+                            }
+                            .None => ()
+                        }
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .React(event_id, key) => {
+            match s.session {
+                .Some(sess) => {
+                    match s.selected_room {
+                        .Some(rid) => {
+                            let txn = alloc_txn(mut s)
+                            actions.push(Action.SendReaction {
+                                session: sess.clone()
+                                room_id: rid.clone()
+                                txn_id: txn
+                                event_id
+                                key
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        .Redact(event_id) => {
+            match s.session {
+                .Some(sess) => {
+                    match s.selected_room {
+                        .Some(rid) => {
+                            let txn = alloc_txn(mut s)
+                            actions.push(Action.RedactEvent {
+                                session: sess.clone()
+                                room_id: rid.clone()
+                                event_id
+                                txn_id: txn
+                            })
+                        }
+                        .None => ()
+                    }
+                }
+                .None => ()
+            }
+        }
+        .StatusMessage(err) => s.status_error = .Some(err)
+        .PollWorker => ()
+    }
+    actions
+}

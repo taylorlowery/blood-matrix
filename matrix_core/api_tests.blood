@@ -1,0 +1,194 @@
+namespace matrix_core
+
+fn body_text(req: http.ClientRequest) -> str {
+    match req.body {
+        .Text { data } => data.clone()
+        .Json { data } => data.clone()
+        .Bytes { data } => std.text.from_utf8_slice(data.view_of()) ?? ""
+        .Empty => ""
+    }
+}
+
+fn sample_session() -> Session {
+    Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "DEV1"
+        access_token: "syt_secret_token"
+    }
+}
+
+test "url_encode_segment escapes matrix sigils and reserved chars" {
+    assert url_encode_segment("!room:example.org") == "%21room%3Aexample.org"
+    assert url_encode_segment("@alice:example.org") == "%40alice%3Aexample.org"
+    assert url_encode_segment(r"$ev+1/2=3") == "%24ev%2B1%2F2%3D3"
+    assert url_encode_segment("plain-id_1.0~x") == "plain-id_1.0~x"
+}
+
+test "login_password posts m.login.password and parses session" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/login",
+            200u16,
+            r#"{"user_id":"@alice:example.org","access_token":"tok_123","device_id":"DEV9"}"#,
+        )
+        let s = login_password("https://hs.example.org/", "alice", "hunter2")?
+        assert s.homeserver == "https://hs.example.org"
+        assert s.user_id == "@alice:example.org"
+        assert s.access_token == "tok_123"
+        assert s.device_id == "DEV9"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].method == http.Method.Post
+        assert reqs[0].url == "https://hs.example.org/_matrix/client/v3/login"
+        let b = body_text(reqs[0])
+        assert b.contains("\"m.login.password\"")
+        assert b.contains("\"m.id.user\"")
+        assert b.contains("\"alice\"")
+        assert b.contains("\"hunter2\"")
+    }
+}
+
+test "login_password maps 403 matrix error response" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/login",
+            403u16,
+            r#"{"errcode":"M_FORBIDDEN","error":"Invalid password"}"#,
+        )
+        let res = try { login_password("https://hs.example.org", "alice", "wrong")? }
+        match res {
+            .Err(MatrixError.Http { status, errcode, message }) => {
+                assert status == 403u16
+                assert errcode == "M_FORBIDDEN"
+                assert message == "Invalid password"
+            }
+            _ => assert false
+        }
+    }
+}
+
+test "sync sends bearer token and optional since param" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_get("/_matrix/client/v3/sync", 200u16, r#"{"next_batch":"s2"}"#)
+        let s = sample_session()
+        let raw1 = sync_once(s, .None, 0)?
+        assert raw1.contains("s2")
+        let raw2 = sync_once(s, .Some("s1_tok"), 30000)?
+        assert raw2.contains("s2")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].url == "https://hs.example.org/_matrix/client/v3/sync?timeout=0"
+        assert reqs[0].headers.get("authorization") == .Some("Bearer syt_secret_token")
+        assert reqs[1].url == "https://hs.example.org/_matrix/client/v3/sync?timeout=30000&since=s1_tok"
+    }
+}
+
+test "send_text plain and reply send PUT with expected payload" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on(
+            .Put,
+            .Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            r#"{"event_id":"$sent1"}"#,
+        )
+        let s = sample_session()
+        let id1 = send_text(s, "!r:example.org", "t1", "hello world", .None)?
+        let id2 = send_text(s, "!r:example.org", "t2", "reply body", .Some(r"$orig"))?
+        assert id1 == r"$sent1"
+        assert id2 == r"$sent1"
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/send/m.room.message/t1"
+        let b1 = body_text(reqs[0])
+        assert b1.contains("\"m.text\"")
+        assert b1.contains("\"hello world\"")
+        assert !b1.contains("m.in_reply_to")
+
+        let b2 = body_text(reqs[1])
+        assert b2.contains("\"m.in_reply_to\"")
+        assert b2.contains(r#""$orig""#)
+    }
+}
+
+test "edit_text sends m.replace and m.new_content" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on(
+            .Put,
+            .Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            r#"{"event_id":"$edit1"}"#,
+        )
+        let id = edit_text(sample_session(), "!r:example.org", "t3", r"$orig", "fixed text")?
+        assert id == r"$edit1"
+        let b = body_text(http.ClientStubCtrl.requests()[0])
+        assert b.contains("\"m.replace\"")
+        assert b.contains("\"m.new_content\"")
+        assert b.contains(r#""$orig""#)
+        assert b.contains("\"fixed text\"")
+    }
+}
+
+test "redact_event sends PUT to redact endpoint" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on(
+            .Put,
+            .Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            r#"{"event_id":"$red1"}"#,
+        )
+        let id = redact_event(sample_session(), "!r:example.org", r"$ev1", "t4", "oops")?
+        assert id == r"$red1"
+        let req = http.ClientStubCtrl.requests()[0]
+        assert req.url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/redact/%24ev1/t4"
+        assert body_text(req).contains("\"oops\"")
+    }
+}
+
+test "send_reaction sends m.annotation event" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on(
+            .Put,
+            .Prefix { prefix: "/_matrix/client/v3/rooms/" },
+            200u16,
+            r#"{"event_id":"$rx1"}"#,
+        )
+        let id = send_reaction(sample_session(), "!r:example.org", "t5", r"$ev1", "👍")?
+        assert id == r"$rx1"
+        let req = http.ClientStubCtrl.requests()[0]
+        assert req.url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/send/m.reaction/t5"
+        let b = body_text(req)
+        assert b.contains("\"m.annotation\"")
+        assert b.contains(r#""$ev1""#)
+        assert b.contains("\"👍\"")
+    }
+}
+
+test "send_typing and send_read_receipt hit correct endpoints" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on(.Put, .Prefix { prefix: "/_matrix/client/v3/rooms/" }, 200u16, "{}")
+        http.ClientStubCtrl.on(.Post, .Prefix { prefix: "/_matrix/client/v3/rooms/" }, 200u16, "{}")
+        let s = sample_session()
+        send_typing(s, "!r:example.org", true, 15000)?
+        send_read_receipt(s, "!r:example.org", r"$ev9")?
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].method == http.Method.Put
+        assert reqs[0].url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/typing/%40alice%3Aexample.org"
+        assert body_text(reqs[0]).contains("\"typing\":true")
+        assert reqs[1].method == http.Method.Post
+        assert reqs[1].url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/receipt/m.read/%24ev9"
+    }
+}

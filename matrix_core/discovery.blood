@@ -1,0 +1,61 @@
+namespace matrix_core
+
+pub fn trim_trailing_slashes(input: str) -> str {
+    let trimmed = input.trim()
+    let end: u64 = trimmed.len()
+    loop (n: u64 = end) {
+        if n > 0 && trimmed.byte(n - 1) == '/' {
+            continue(n - 1)
+        }
+        return trimmed[0..n].clone()
+    }
+}
+
+pub fn normalize_homeserver(raw: str) -> str {
+    let s = trim_trailing_slashes(raw)
+    if s.starts_with("https://") || s.starts_with("http://") {
+        s
+    } else {
+        "https://$s"
+    }
+}
+
+pub fn parse_well_known(body: str) -> str fails { MatrixError } {
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let hs = try { cur.field("m.homeserver")? } catch {
+        std.json.Bad { .. } => fail MatrixError.MissingField { name: "m.homeserver" }
+    }
+    let base = try { hs.field("base_url")?.as_str()? } catch {
+        std.json.Bad { .. } => fail MatrixError.MissingField { name: "m.homeserver.base_url" }
+    }
+    let clean = trim_trailing_slashes(base)
+    if clean.is_empty() {
+        fail MatrixError.InvalidUrl { detail: "empty m.homeserver.base_url" }
+    }
+    normalize_homeserver(clean)
+}
+
+pub fn discover_homeserver(input: str) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(input)
+    if base == "https://" || base == "http://" {
+        fail MatrixError.InvalidUrl { detail: "homeserver URL is empty" }
+    }
+    let url = "$base/.well-known/matrix/client"
+    let req = http.ClientRequest.get(url)
+    let resp = try { http.Call.execute(req)? } catch {
+        e => fail MatrixError.Network { detail: e.describe() }
+    }
+    if resp.status == 404u16 {
+        return base
+    }
+    if !resp.is_ok() {
+        fail MatrixError.Http {
+            status: resp.status
+            errcode: "WELL_KNOWN_ERROR"
+            message: resp.text() ?? ""
+        }
+    }
+    let body = resp.text() ?? ""
+    parse_well_known(body)?
+}

@@ -1,0 +1,47 @@
+namespace matrix_core
+
+test "normalize_homeserver adds https scheme when missing" {
+    assert normalize_homeserver("matrix.org") == "https://matrix.org"
+    assert normalize_homeserver("  chat.example.com/  ") == "https://chat.example.com"
+}
+
+test "normalize_homeserver preserves explicit scheme and trims trailing slashes" {
+    assert normalize_homeserver("https://chat.example.com///") == "https://chat.example.com"
+    assert normalize_homeserver("http://localhost:8008/") == "http://localhost:8008"
+}
+
+test "parse_well_known extracts base_url and trims trailing slash" {
+    let body = "{\"m.homeserver\":{\"base_url\":\"https://matrix-client.matrix.org/\"}}"
+    assert parse_well_known(body)? == "https://matrix-client.matrix.org"
+}
+
+test "parse_well_known fails on missing base_url" {
+    let body = "{\"m.homeserver\":{}}"
+    let res = try { parse_well_known(body)? }
+    assert res.is_err()
+}
+
+test "discover_homeserver returns well-known base_url on 200" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_get(
+            "/.well-known/matrix/client",
+            200u16,
+            "{\"m.homeserver\":{\"base_url\":\"https://hs.example.org/\"}}",
+        )
+        let url = discover_homeserver("example.org")?
+        assert url == "https://hs.example.org"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].url == "https://example.org/.well-known/matrix/client"
+    }
+}
+
+test "discover_homeserver falls back to normalized url on 404" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_get("/.well-known/matrix/client", 404u16, "Not Found")
+        let url = discover_homeserver("http://localhost:8008/")?
+        assert url == "http://localhost:8008"
+    }
+}

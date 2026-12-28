@@ -1,0 +1,269 @@
+namespace matrix_core
+
+fn is_unreserved_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') ||
+    (b >= 'a' && b <= 'z') ||
+    (b >= '0' && b <= '9') ||
+    b == '-' || b == '_' || b == '.' || b == '~'
+}
+
+fn hex_upper(n: u8) -> u8 {
+    if n < 10u8 {
+        '0' + n
+    } else {
+        'A' + (n - 10u8)
+    }
+}
+
+pub fn url_encode_segment(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() * 3)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_unreserved_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_upper((b >> 4) & 0x0Fu8))
+            out.push_byte(hex_upper(b & 0x0Fu8))
+        }
+    }
+    out.to_str() ?? ""
+}
+
+fn parse_matrix_http_error(status: u16, body: [u8]) -> MatrixError {
+    let cur = std.json.Cursor.new(body)
+    let errcode = cur.str_or("errcode", "M_UNKNOWN") ?? "M_UNKNOWN"
+    let message = cur.str_or("error", "") ?? ""
+    let msg = if message.is_empty() {
+        std.text.from_utf8_slice(body) ?? "HTTP $status"
+    } else {
+        message
+    }
+    MatrixError.Http { status, errcode, message: msg }
+}
+
+fn execute_checked(req: http.ClientRequest) -> http.ClientResponse needs { http.Call } fails { MatrixError } {
+    let resp = try { http.Call.execute(req)? } catch {
+        e => fail MatrixError.Network { detail: e.describe() }
+    }
+    if !resp.is_ok() {
+        fail parse_matrix_http_error(resp.status, resp.bytes())
+    }
+    resp
+}
+
+fn build_auth_request(method: http.Method, url: str, token: str) -> http.ClientRequest fails { MatrixError } {
+    let req = http.ClientRequest.new(method, url)
+    try { req.with_bearer(token)? } catch {
+        _ => fail MatrixError.InvalidUrl { detail: "invalid Authorization bearer token" }
+    }
+}
+
+fn parse_event_id_response(resp: http.ClientResponse) -> str fails { MatrixError } {
+    let cur = std.json.Cursor.new(resp.bytes())
+    try { cur.field("event_id")?.as_str()? } catch {
+        std.json.Bad { .. } => fail MatrixError.MissingField { name: "event_id" }
+    }
+}
+
+@derive(std.Json)
+priv struct LoginIdentifier {
+    @std.Json(rename: "type")
+    kind: str = "m.id.user"
+    user: str
+}
+
+@derive(std.Json)
+priv struct LoginRequestBody {
+    @std.Json(rename: "type")
+    kind: str = "m.login.password"
+    identifier: LoginIdentifier
+    password: str
+}
+
+@derive(std.Json)
+priv struct LoginResponseBody {
+    user_id: str
+    access_token: str
+    device_id: str = ""
+}
+
+pub fn login_password(homeserver: str, user: str, password: str) -> Session needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(homeserver)
+    let payload = LoginRequestBody {
+        identifier: LoginIdentifier { user: user.clone() }
+        password: password.clone()
+    }
+    let body = std.json.encode(payload)
+    let req = http.ClientRequest.post("$base/_matrix/client/v3/login").with_json_body(body)
+    let resp = execute_checked(req)?
+    let parsed = try { std.json.decode_bytes<LoginResponseBody>(resp.bytes())? } catch {
+        std.json.Bad { .. } => fail MatrixError.Decode { detail: "invalid login response JSON" }
+    }
+    Session {
+        homeserver: base
+        user_id: parsed.user_id
+        device_id: parsed.device_id
+        access_token: parsed.access_token
+    }
+}
+
+pub fn sync_once(session: Session, since: Option<str>, timeout_ms: u64) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let url = match since {
+        .Some(tok) => {
+            let enc = url_encode_segment(tok)
+            "$base/_matrix/client/v3/sync?timeout=$timeout_ms&since=$enc"
+        }
+        .None => "$base/_matrix/client/v3/sync?timeout=$timeout_ms"
+    }
+    let req = build_auth_request(.Get, url, session.access_token)?
+    let resp = execute_checked(req)?
+    try { resp.text()? } catch {
+        e => fail MatrixError.Decode { detail: e.describe() }
+    }
+}
+
+@derive(std.Json)
+priv struct InReplyTo {
+    event_id: str
+}
+
+@derive(std.Json)
+priv struct ReplyRelatesTo {
+    @std.Json(rename: "m.in_reply_to")
+    in_reply_to: InReplyTo
+}
+
+@derive(std.Json)
+priv struct TextMessageBody {
+    msgtype: str = "m.text"
+    body: str
+}
+
+@derive(std.Json)
+priv struct ReplyMessageBody {
+    msgtype: str = "m.text"
+    body: str
+    @std.Json(rename: "m.relates_to")
+    relates_to: ReplyRelatesTo
+}
+
+@derive(std.Json)
+priv struct EditRelatesTo {
+    rel_type: str = "m.replace"
+    event_id: str
+}
+
+@derive(std.Json)
+priv struct EditMessageBody {
+    msgtype: str = "m.text"
+    body: str
+    @std.Json(rename: "m.new_content")
+    new_content: TextMessageBody
+    @std.Json(rename: "m.relates_to")
+    relates_to: EditRelatesTo
+}
+
+@derive(std.Json)
+priv struct RedactBody {
+    @std.Json(omit_empty: true)
+    reason: str = ""
+}
+
+@derive(std.Json)
+priv struct ReactionRelatesTo {
+    rel_type: str = "m.annotation"
+    event_id: str
+    key: str
+}
+
+@derive(std.Json)
+priv struct ReactionBody {
+    @std.Json(rename: "m.relates_to")
+    relates_to: ReactionRelatesTo
+}
+
+@derive(std.Json)
+priv struct TypingBody {
+    typing: bool
+    timeout: u64
+}
+
+pub fn send_text(session: Session, room_id: str, txn_id: str, body: str, reply_to: Option<str>) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let t_enc = url_encode_segment(txn_id)
+    let url = "$base/_matrix/client/v3/rooms/$r_enc/send/m.room.message/$t_enc"
+    let json = match reply_to {
+        .Some(ev_id) => std.json.encode(ReplyMessageBody {
+            body: body.clone()
+            relates_to: ReplyRelatesTo {
+                in_reply_to: InReplyTo { event_id: ev_id.clone() }
+            }
+        })
+        .None => std.json.encode(TextMessageBody { body: body.clone() })
+    }
+    let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(json)
+    let resp = execute_checked(req)?
+    parse_event_id_response(resp)?
+}
+
+pub fn edit_text(session: Session, room_id: str, txn_id: str, target_event_id: str, new_body: str) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let t_enc = url_encode_segment(txn_id)
+    let url = "$base/_matrix/client/v3/rooms/$r_enc/send/m.room.message/$t_enc"
+    let json = std.json.encode(EditMessageBody {
+        body: "* $new_body"
+        new_content: TextMessageBody { body: new_body.clone() }
+        relates_to: EditRelatesTo { event_id: target_event_id.clone() }
+    })
+    let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(json)
+    let resp = execute_checked(req)?
+    parse_event_id_response(resp)?
+}
+
+pub fn redact_event(session: Session, room_id: str, event_id: str, txn_id: str, reason: str) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let e_enc = url_encode_segment(event_id)
+    let t_enc = url_encode_segment(txn_id)
+    let url = "$base/_matrix/client/v3/rooms/$r_enc/redact/$e_enc/$t_enc"
+    let json = std.json.encode(RedactBody { reason: reason.clone() })
+    let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(json)
+    let resp = execute_checked(req)?
+    parse_event_id_response(resp)?
+}
+
+pub fn send_reaction(session: Session, room_id: str, txn_id: str, event_id: str, key: str) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let t_enc = url_encode_segment(txn_id)
+    let url = "$base/_matrix/client/v3/rooms/$r_enc/send/m.reaction/$t_enc"
+    let json = std.json.encode(ReactionBody {
+        relates_to: ReactionRelatesTo { event_id: event_id.clone(), key: key.clone() }
+    })
+    let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(json)
+    let resp = execute_checked(req)?
+    parse_event_id_response(resp)?
+}
+
+pub fn send_typing(session: Session, room_id: str, typing: bool, timeout_ms: u64) needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let u_enc = url_encode_segment(session.user_id)
+    let url = "$base/_matrix/client/v3/rooms/$r_enc/typing/$u_enc"
+    let json = std.json.encode(TypingBody { typing, timeout: timeout_ms })
+    let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(json)
+    let _ = execute_checked(req)?
+}
+
+pub fn send_read_receipt(session: Session, room_id: str, event_id: str) needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let e_enc = url_encode_segment(event_id)
+    let url = "$base/_matrix/client/v3/rooms/$r_enc/receipt/m.read/$e_enc"
+    let req = build_auth_request(.Post, url, session.access_token)?.with_json_body("{}")
+    let _ = execute_checked(req)?
+}
