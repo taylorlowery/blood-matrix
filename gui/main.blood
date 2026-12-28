@@ -622,35 +622,39 @@ pub fn main() -> u8 {
                 defer sh.close()
                 preload_emoji_images(mut sh, mut start_state)
                 let scene = ui.Scene.new<Msg>(1120.0, 740.0)
-                sh.run_with(mut scene, mut start_state, 16u64, draw) { mut s, move msg, move cmds =>
-                    let dispatched = false
-                    match msg {
-                        .PollWorker => {
-                            s.poll_armed = false
-                            loop {
-                                match res_ch.try_recv() {
-                                    .Ok(ev) => {
-                                        let more = reduce(mut s, move ev)
-                                        if dispatch_actions(more, act_sink, sync_sink) {
-                                            dispatched = true
-                                        }
-                                    }
-                                    .Err(_) => break
-                                }
+                let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+                let ev_buf: Vec<ui.engine.HostEvent> = Vec.filled(64, empty_ev)
+
+                let kind0 = scene.step_host_with(start_state, mut sh, draw)
+                let _ = sh.present(mut scene, kind0, scene.wants_frame())
+
+                loop {
+                    let alive = sh.poll_inputs_with(32u64, mut ev_buf.items.slice_mut(0, 64), mut scene, mut start_state, ui.OutlineText {}, draw) { mut s, move msg, move cmds =>
+                        let actions = reduce(mut s, move msg)
+                        let _ = dispatch_actions(actions, act_sink, sync_sink)
+                        move cmds
+                    }
+                    if !alive {
+                        break
+                    }
+                    let got_any = false
+                    loop {
+                        match res_ch.try_recv() {
+                            .Ok(ev) => {
+                                got_any = true
+                                let more = reduce(mut start_state, move ev)
+                                let _ = dispatch_actions(more, act_sink, sync_sink)
                             }
-                        }
-                        other => {
-                            let actions = reduce(mut s, move other)
-                            if dispatch_actions(actions, act_sink, sync_sink) {
-                                dispatched = true
-                            }
+                            .Err(_) => break
                         }
                     }
-                    if !s.poll_armed && (dispatched || s.logging_in || s.screen == Screen.Chat) {
-                        s.poll_armed = true
-                        cmds.after(std.time.millis(50), .PollWorker)
+                    if got_any {
+                        scene.invalidate()
                     }
-                    move cmds
+                    let kind = scene.step_host_with(start_state, mut sh, draw)
+                    if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
+                        let _ = sh.present(mut scene, kind, scene.wants_frame())
+                    }
                 }
                 exit_code = 0u8
             }
