@@ -169,3 +169,25 @@ test "encrypted room view renders E2EE indicator and load older messages button"
     w.input_with(mut s, .Activate { id: older_btn }, draw, noop_on)
     assert s.loading_history_rooms.contains("!sec:example.org")
 }
+
+test "sidebar backup unlock toggle and sign out button work headlessly" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let w = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let backup_btn = ui.key("chat_root").child("sidebar").child("backup_btn")
+    w.input_with(mut s, .Activate { id: backup_btn }, draw, noop_on)
+    assert s.show_backup_panel
+
+    let signout_btn = ui.key("chat_root").child("sidebar").child("signout_btn")
+    w.input_with(mut s, .Activate { id: signout_btn }, draw, noop_on)
+    assert s.screen == Screen.Login
+}

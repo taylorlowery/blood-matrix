@@ -1,5 +1,7 @@
 /blood-matrix
 .blood-store/
+/crypto_ffi/target/
+/matrix_crypto/vendor/lib/*.a
 *.o
 *.so
 *.a

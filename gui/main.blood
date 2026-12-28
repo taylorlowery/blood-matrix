@@ -1,5 +1,14 @@
 namespace gui
 
+struct CryptoSlot {
+    handle: Option<matrix_crypto.CryptoHandle> = .None
+}
+
+struct RuntimePaths {
+    db_path: str
+    crypto_dir: str
+}
+
 fn read_clipboard_wl_paste() -> str needs { std.sys.Process } {
     let cmd = std.sys.command("wl-paste")
     cmd.args = ["--no-newline"]
@@ -17,8 +26,240 @@ fn read_clipboard_wl_paste() -> str needs { std.sys.Process } {
     }
 }
 
-fn execute_action(act: Action) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+fn flush_outgoing_crypto(
+    session: matrix_core.Session,
+    h: matrix_crypto.CryptoHandle,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, matrix_crypto.CryptoFfi } {
+    let .Ok(reqs_json) = matrix_crypto.outgoing_requests(h) else { return }
+    let bytes = std.bytes.of_str(reqs_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    loop {
+        let elem = cur.next_elem() ?? .None
+        let .Some(item) = elem else { break }
+        let req_id = item.str_or("id", "") ?? ""
+        let kind = item.str_or("kind", "") ?? ""
+        let method = item.str_or("method", "") ?? ""
+        let path = item.str_or("path", "") ?? ""
+        let body = item.str_or("body", "") ?? ""
+        if req_id.is_empty() || path.is_empty() {
+            continue
+        }
+        match matrix_core.live_execute_raw_request(session, method, path, body) {
+            .Ok(resp_body) => {
+                let _ = matrix_crypto.mark_request_sent(h, req_id, kind, resp_body)
+            }
+            .Err(_) => ()
+        }
+    }
+}
+
+fn run_wire_requests(
+    session: matrix_core.Session,
+    h: matrix_crypto.CryptoHandle,
+    reqs_cur: std.json.Cursor,
+) -> bool needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, matrix_crypto.CryptoFfi } {
+    let saw_claim = false
+    let cur = reqs_cur
+    loop {
+        let elem = cur.next_elem() ?? .None
+        let .Some(item) = elem else { break }
+        let req_id = item.str_or("id", "") ?? ""
+        let kind = item.str_or("kind", "") ?? ""
+        let method = item.str_or("method", "") ?? ""
+        let path = item.str_or("path", "") ?? ""
+        let body = item.str_or("body", "") ?? ""
+        if kind == "keys_claim" {
+            saw_claim = true
+        }
+        if !req_id.is_empty() && !path.is_empty() {
+            match matrix_core.live_execute_raw_request(session, method, path, body) {
+                .Ok(resp_body) => {
+                    let _ = matrix_crypto.mark_request_sent(h, req_id, kind, resp_body)
+                }
+                .Err(_) => ()
+            }
+        }
+    }
+    saw_claim
+}
+
+fn send_encrypted_message_like(
+    session: matrix_core.Session,
+    room_id: str,
+    txn_id: str,
+    ev_type: str,
+    content_json: str,
+    crypto: view std.sync.Shared<std.sync.Mutex<CryptoSlot>>,
+) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, matrix_crypto.CryptoFfi } {
+    let members = match matrix_core.live_fetch_joined_members(session, room_id) {
+        .Ok(m) => m
+        .Err(e) => return .Err("members: $e")
+    }
+    let members_json = std.json.encode(members)
+
+    let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+    let .Some(h) = opt_h else { return .Err("E2EE is not initialized yet") }
+
+    flush_outgoing_crypto(session, h)
+
+    // Attempt 1 (may emit keys_claim + retry once after fulfilling OTKs)
+    let enc_json = match matrix_crypto.encrypt_event(h, room_id, members_json, ev_type, content_json) {
+        .Ok(j) => j
+        .Err(e) => return .Err(e)
+    }
+    let bytes1 = std.bytes.of_str(enc_json)
+    let cur1 = std.json.Cursor.new(bytes1.view_of())
+    let need_retry = match cur1.opt_field("outgoing_requests") ?? .None {
+        .Some(rc) => run_wire_requests(session, h, rc)
+        .None => false
+    }
+
+    let final_enc_json = if need_retry {
+        match matrix_crypto.encrypt_event(h, room_id, members_json, ev_type, content_json) {
+            .Ok(j2) => {
+                let b2 = std.bytes.of_str(j2)
+                let c2 = std.json.Cursor.new(b2.view_of())
+                match c2.opt_field("outgoing_requests") ?? .None {
+                    .Some(rc2) => {
+                        let _ = run_wire_requests(session, h, rc2)
+                    }
+                    .None => ()
+                }
+                j2
+            }
+            .Err(e) => return .Err(e)
+        }
+    } else {
+        enc_json
+    }
+
+    let fb = std.bytes.of_str(final_enc_json)
+    let fc = std.json.Cursor.new(fb.view_of())
+    let content_raw = match fc.opt_field("encrypted_content") ?? .None {
+        .Some(evc) => std.text.from_utf8_slice(evc.raw() ?? []) ?? ""
+        .None => ""
+    }
+    if content_raw.is_empty() {
+        return .Err("missing encrypted_content")
+    }
+    matrix_core.live_send_encrypted_event(session, room_id, txn_id, content_raw)
+}
+
+fn plain_text_content_json(body: str, reply_to: Option<str>) -> str {
+    let eb = std.json.encode(body)
+    match reply_to {
+        .Some(rid) => {
+            let er = std.json.encode(rid)
+            "{\"msgtype\":\"m.text\",\"body\":$eb,\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":$er}}}"
+        }
+        .None => "{\"msgtype\":\"m.text\",\"body\":$eb}"
+    }
+}
+
+fn edit_content_json(target_event_id: str, new_body: str) -> str {
+    let eb = std.json.encode(new_body)
+    let ef = std.json.encode("* $new_body")
+    let et = std.json.encode(target_event_id)
+    "{\"msgtype\":\"m.text\",\"body\":$ef,\"m.new_content\":{\"msgtype\":\"m.text\",\"body\":$eb},\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":$et}}"
+}
+
+fn reaction_content_json(event_id: str, key: str) -> str {
+    let ee = std.json.encode(event_id)
+    let ek = std.json.encode(key)
+    "{\"m.relates_to\":{\"rel_type\":\"m.annotation\",\"event_id\":$ee,\"key\":$ek}}"
+}
+
+fn parse_backup_counts(json: str) -> (u64, u64) {
+    let b = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(b.view_of())
+    let imp = c.u64_or("imported", 0) ?? 0
+    let tot = c.u64_or("total", 0) ?? 0
+    (imp, tot)
+}
+
+fn execute_action(
+    act: Action,
+    paths: RuntimePaths,
+    crypto: view std.sync.Shared<std.sync.Mutex<CryptoSlot>>,
+    tx: view std.sync.Sink<Msg>,
+) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks, matrix_crypto.CryptoFfi } {
     match act {
+        .LoadSavedSession => {
+            match matrix_core.live_store_load_session(paths.db_path) {
+                .Ok(opt) => .Some(Msg.SavedSessionLoaded(opt))
+                .Err(_) => .None
+            }
+        }
+        .SaveSession { session, next_batch } => {
+            let _ = matrix_core.live_store_save_session(paths.db_path, session, next_batch)
+            .None
+        }
+        .ClearSession => {
+            let _ = matrix_core.live_store_clear_session(paths.db_path)
+            std.sync.Shared.with_mutex(crypto) { mut slot =>
+                match slot.handle {
+                    .Some(h) => {
+                        matrix_crypto.close(h)
+                        slot.handle = .None
+                    }
+                    .None => ()
+                }
+            }
+            .None
+        }
+        .InitCrypto { session } => {
+            let did = if session.device_id.is_empty() { "BLOOD_DEV" } else { session.device_id }
+            match matrix_crypto.open(paths.crypto_dir, session.user_id, did) {
+                .Ok(h) => {
+                    std.sync.Shared.with_mutex(crypto) { mut slot =>
+                        match slot.handle {
+                            .Some(old) => matrix_crypto.close(old)
+                            .None => ()
+                        }
+                        slot.handle = .Some(h)
+                    }
+                    flush_outgoing_crypto(session, h)
+                    .Some(Msg.CryptoReady(true, ""))
+                }
+                .Err(err) => .Some(Msg.CryptoReady(false, err))
+            }
+        }
+        .UnlockBackup { session, recovery_key } => {
+            let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+            let .Some(h) = opt_h else { return .Some(Msg.BackupFailed("E2EE is not initialized yet.")) }
+            match matrix_core.live_fetch_backup_bundle(session) {
+                .Ok(bundle) => {
+                    match matrix_crypto.import_backup(
+                        h,
+                        recovery_key,
+                        bundle.key_info_json,
+                        bundle.backup_secret_json,
+                        bundle.version,
+                        bundle.room_keys_json,
+                    ) {
+                        .Ok(res_json) => {
+                            let (imp, tot) = parse_backup_counts(res_json)
+                            .Some(Msg.BackupUnlocked(imp, tot))
+                        }
+                        .Err(err) => .Some(Msg.BackupFailed(err))
+                    }
+                }
+                .Err(err) => .Some(Msg.BackupFailed(err))
+            }
+        }
+        .DecryptEvents { events } => {
+            let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+            let .Some(h) = opt_h else { return .None }
+            for ev in events {
+                match matrix_crypto.decrypt_event(h, ev.room_id, ev.raw_event_json) {
+                    .Ok(dec_json) => {
+                        let _ = tx.try_send(Msg.EventDecrypted(ev.room_id.clone(), ev.event_id.clone(), dec_json))
+                    }
+                    .Err(_) => ()
+                }
+            }
+            .None
+        }
         .Login { homeserver, username, password } => {
             match matrix_core.live_login(homeserver, username, password) {
                 .Ok(sess) => .Some(Msg.LoginSucceeded(sess))
@@ -27,7 +268,17 @@ fn execute_action(act: Action) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, 
         }
         .Sync { session, since } => {
             match matrix_core.live_sync(session, since, 15000) {
-                .Ok(body) => .Some(Msg.SyncApplied(body))
+                .Ok(body) => {
+                    let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+                    match opt_h {
+                        .Some(h) => {
+                            let _ = matrix_crypto.receive_sync(h, body)
+                            flush_outgoing_crypto(session, h)
+                        }
+                        .None => ()
+                    }
+                    .Some(Msg.SyncApplied(body))
+                }
                 .Err(err) => .Some(Msg.SyncFailed(err))
             }
         }
@@ -41,14 +292,26 @@ fn execute_action(act: Action) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, 
             let text = read_clipboard_wl_paste()
             .Some(Msg.ClipboardPasted(target, text))
         }
-        .SendText { session, room_id, txn_id, body, reply_to } => {
-            match matrix_core.live_send_text(session, room_id, txn_id, body, reply_to) {
+        .SendText { session, room_id, txn_id, body, reply_to, encrypted } => {
+            let res = if encrypted {
+                let c = plain_text_content_json(body, reply_to)
+                send_encrypted_message_like(session, room_id, txn_id, "m.room.message", c, crypto)
+            } else {
+                matrix_core.live_send_text(session, room_id, txn_id, body, reply_to)
+            }
+            match res {
                 .Ok(_) => .None
                 .Err(err) => .Some(Msg.StatusMessage("Send failed: $err"))
             }
         }
-        .EditText { session, room_id, txn_id, target_event_id, new_body } => {
-            match matrix_core.live_edit_text(session, room_id, txn_id, target_event_id, new_body) {
+        .EditText { session, room_id, txn_id, target_event_id, new_body, encrypted } => {
+            let res = if encrypted {
+                let c = edit_content_json(target_event_id, new_body)
+                send_encrypted_message_like(session, room_id, txn_id, "m.room.message", c, crypto)
+            } else {
+                matrix_core.live_edit_text(session, room_id, txn_id, target_event_id, new_body)
+            }
+            match res {
                 .Ok(_) => .None
                 .Err(err) => .Some(Msg.StatusMessage("Edit failed: $err"))
             }
@@ -59,8 +322,14 @@ fn execute_action(act: Action) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, 
                 .Err(err) => .Some(Msg.StatusMessage("Delete failed: $err"))
             }
         }
-        .SendReaction { session, room_id, txn_id, event_id, key } => {
-            match matrix_core.live_send_reaction(session, room_id, txn_id, event_id, key) {
+        .SendReaction { session, room_id, txn_id, event_id, key, encrypted } => {
+            let res = if encrypted {
+                let c = reaction_content_json(event_id, key)
+                send_encrypted_message_like(session, room_id, txn_id, "m.reaction", c, crypto)
+            } else {
+                matrix_core.live_send_reaction(session, room_id, txn_id, event_id, key)
+            }
+            match res {
                 .Ok(_) => .None
                 .Err(err) => .Some(Msg.StatusMessage("Reaction failed: $err"))
             }
@@ -99,12 +368,14 @@ fn dispatch_actions(
 fn worker_loop(
     rx: view std.sync.Channel<Action>,
     tx: view std.sync.Sink<Msg>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
+    paths: RuntimePaths,
+    crypto: view std.sync.Shared<std.sync.Mutex<CryptoSlot>>,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Fs, std.sys.Process, std.tasks.Tasks, matrix_crypto.CryptoFfi } {
     loop {
         let act = try { rx.recv()? } catch {
             std.sync.ChannelClosed {} => break
         }
-        match execute_action(act) {
+        match execute_action(act, paths, crypto, tx) {
             .Some(follow) => { let _ = tx.try_send(move follow) }
             .None => ()
         }
@@ -116,7 +387,21 @@ pub fn main() -> u8 {
         ui.WindowHost
         std.sys.Host
         std.tasks.PoolTasks
+        matrix_crypto.CryptoFfi
     } {
+        let data_dir = matrix_core.default_data_dir()
+        let _ = matrix_core.ensure_data_dir(data_dir)
+        let crypto_dir = std.path.join(data_dir, "crypto")
+        let _ = matrix_core.ensure_data_dir(crypto_dir)
+        let paths = RuntimePaths {
+            db_path: std.path.join(data_dir, "state.db")
+            crypto_dir
+        }
+
+        let crypto_shared = std.sync.Shared.new_mutex(CryptoSlot {})
+        let crypto_a = crypto_shared.share()
+        let crypto_b = crypto_shared.share()
+
         let act_ch = std.sync.Channel.unbounded<Action>()
         let sync_ch = std.sync.Channel.unbounded<Action>()
         let res_ch = std.sync.Channel.unbounded<Msg>()
@@ -126,16 +411,25 @@ pub fn main() -> u8 {
         let res_sink_a = res_ch.sink()
         let res_sink_b = res_sink_a.share()
 
+        // Restore persisted session synchronously before opening the window (zero login flash).
+        let start_state = initial_state()
+        match matrix_core.live_store_load_session(paths.db_path) {
+            .Ok(opt) => {
+                let boot_actions = reduce(mut start_state, .SavedSessionLoaded(opt))
+                let _ = dispatch_actions(boot_actions, act_sink, sync_sink)
+            }
+            .Err(_) => ()
+        }
         let exit_code: u8 = 0
         scope {
             let act_worker = fork {
-                worker_loop(act_ch, res_sink_a)
+                worker_loop(act_ch, res_sink_a, paths.clone(), crypto_a)
             }
             let sync_worker = fork {
-                worker_loop(sync_ch, res_sink_b)
+                worker_loop(sync_ch, res_sink_b, paths.clone(), crypto_b)
             }
 
-            exit_code = ui.run("BLOOD // Matrix", 1120.0, 740.0, initial_state(), draw) { mut s, move msg, move cmds =>
+            exit_code = ui.run("BLOOD // Matrix", 1120.0, 740.0, start_state, draw) { mut s, move msg, move cmds =>
                 let dispatched = false
                 match msg {
                     .PollWorker => {
@@ -166,6 +460,7 @@ pub fn main() -> u8 {
                 move cmds
             }
 
+            // Ensure startup session load result is polled even before the first user click.
             act_ch.close()
             sync_ch.close()
             res_ch.close()
@@ -173,6 +468,18 @@ pub fn main() -> u8 {
             std.tasks.Task.cancel(move act_worker)
         }
 
+        std.sync.Shared.with_mutex(crypto_shared) { mut slot =>
+            match slot.handle {
+                .Some(h) => {
+                    matrix_crypto.close(h)
+                    slot.handle = .None
+                }
+                .None => ()
+            }
+        }
+        std.sync.Shared.release_mutex(move crypto_b)
+        std.sync.Shared.release_mutex(move crypto_a)
+        std.sync.Shared.release_mutex(move crypto_shared)
         std.sync.Sink.release(move res_sink_b)
         std.sync.Sink.release(move res_sink_a)
         std.sync.Sink.release(move sync_sink)

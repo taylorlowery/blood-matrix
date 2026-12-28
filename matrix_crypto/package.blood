@@ -1,0 +1,12 @@
+Package {
+    name: "matrix_crypto"
+    caps: []
+    test_caps: [.Env, .Fs]
+    ffi: .Some { value: Ffi {
+        symbols: ["bm_crypto_*"]
+        linux: Link {
+            ld_flags: ["-Lvendor/lib", "-pthread"]
+            libs: ["matrix_crypto_ffi", "dl", "m"]
+        }
+    } }
+}

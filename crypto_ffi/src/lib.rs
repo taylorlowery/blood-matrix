@@ -1,0 +1,1064 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+use std::slice;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use base64::engine::general_purpose::STANDARD as B64;
+use base64::Engine;
+use matrix_sdk_crypto::store::types::BackupDecryptionKey;
+use matrix_sdk_crypto::secret_storage::{AesHmacSha2EncryptedData, SecretStorageKey};
+use matrix_sdk_crypto::types::events::room::encrypted::EncryptedEvent;
+use matrix_sdk_crypto::types::requests::{
+    AnyIncomingResponse, AnyOutgoingRequest, OutgoingRequest, ToDeviceRequest,
+};
+use matrix_sdk_crypto::{
+    DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, OlmMachine, OlmMachineBuilder,
+    TrustRequirement,
+};
+use matrix_sdk_sqlite::SqliteCryptoStore;
+use ruma::api::client::backup::get_backup_keys::v3::Response as GetBackupKeysResponse;
+use ruma::api::client::keys::claim_keys::v3::Response as KeysClaimResponse;
+use ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
+use ruma::api::client::keys::upload_keys::v3::Response as KeysUploadResponse;
+use ruma::api::client::keys::upload_signatures::v3::Response as SignatureUploadResponse;
+use ruma::api::client::sync::sync_events::DeviceLists;
+use ruma::api::client::to_device::send_event_to_device::v3::Response as ToDeviceResponse;
+use ruma::api::{IncomingResponse, IncomingResponseExt};
+use ruma::events::secret::request::SecretName;
+use ruma::events::secret_storage::key::SecretStorageKeyEventContent;
+use ruma::events::{AnyToDeviceEvent, EventContentFromType};
+use ruma::serde::Raw;
+use ruma::{
+    OneTimeKeyAlgorithm, OwnedDeviceId, OwnedRoomId, OwnedTransactionId, OwnedUserId, RoomId, UInt,
+    UserId,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+struct CryptoHandle {
+    rt: tokio::runtime::Runtime,
+    machine: OlmMachine,
+    last_error: Mutex<String>,
+}
+
+impl CryptoHandle {
+    fn set_error(&self, msg: impl Into<String>) {
+        if let Ok(mut g) = self.last_error.lock() {
+            *g = msg.into();
+        }
+    }
+
+    fn clear_error(&self) {
+        if let Ok(mut g) = self.last_error.lock() {
+            g.clear();
+        }
+    }
+}
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn handles() -> &'static Mutex<HashMap<u64, std::sync::Arc<CryptoHandle>>> {
+    static MAP: OnceLock<Mutex<HashMap<u64, std::sync::Arc<CryptoHandle>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn get_handle(id: u64) -> Option<std::sync::Arc<CryptoHandle>> {
+    handles().lock().ok()?.get(&id).cloned()
+}
+
+unsafe fn slice_to_str<'a>(ptr: *const u8, len: usize) -> Result<&'a str, String> {
+    if len == 0 {
+        return Ok("");
+    }
+    if ptr.is_null() {
+        return Err("null input pointer".into());
+    }
+    let bytes = slice::from_raw_parts(ptr, len);
+    std::str::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))
+}
+
+unsafe fn write_out(data: &[u8], out_ptr: *mut u8, out_cap: usize) -> i64 {
+    if out_ptr.is_null() || out_cap < data.len() {
+        return data.len() as i64;
+    }
+    let out = slice::from_raw_parts_mut(out_ptr, out_cap);
+    out[..data.len()].copy_from_slice(data);
+    data.len() as i64
+}
+
+#[derive(Serialize)]
+struct WireOutgoingRequest {
+    id: String,
+    kind: String,
+    method: String,
+    path: String,
+    body: String,
+}
+
+fn serialize_to_device(req: &ToDeviceRequest, id: &str) -> Result<WireOutgoingRequest, String> {
+    let mut messages: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
+    for (uid, dev_map) in &req.messages {
+        let mut inner = BTreeMap::new();
+        for (did, raw_ev) in dev_map {
+            let val: Value = serde_json::from_str(raw_ev.json().get())
+                .map_err(|e| format!("to_device serialize error: {e}"))?;
+            inner.insert(did.to_string(), val);
+        }
+        messages.insert(uid.to_string(), inner);
+    }
+    let body = serde_json::to_string(&serde_json::json!({ "messages": messages }))
+        .map_err(|e| e.to_string())?;
+    let ev_type = req.event_type.to_string();
+    let txn = req.txn_id.to_string();
+    Ok(WireOutgoingRequest {
+        id: id.to_string(),
+        kind: "to_device".into(),
+        method: "PUT".into(),
+        path: format!("/_matrix/client/v3/sendToDevice/{ev_type}/{txn}"),
+        body,
+    })
+}
+
+fn encode_outgoing_request(req: OutgoingRequest) -> Result<Option<WireOutgoingRequest>, String> {
+    let id = req.request_id().to_string();
+    let wire = match req.request() {
+        AnyOutgoingRequest::KeysUpload(r) => {
+            let body = serde_json::to_string(&serde_json::json!({
+                "device_keys": r.device_keys,
+                "one_time_keys": r.one_time_keys,
+                "fallback_keys": r.fallback_keys,
+            }))
+            .map_err(|e| e.to_string())?;
+            WireOutgoingRequest {
+                id,
+                kind: "keys_upload".into(),
+                method: "POST".into(),
+                path: "/_matrix/client/v3/keys/upload".into(),
+                body,
+            }
+        }
+        AnyOutgoingRequest::KeysQuery(r) => {
+            let body = serde_json::to_string(&serde_json::json!({
+                "timeout": r.timeout.map(|d| d.as_millis() as u64).unwrap_or(10_000),
+                "device_keys": r.device_keys,
+            }))
+            .map_err(|e| e.to_string())?;
+            WireOutgoingRequest {
+                id,
+                kind: "keys_query".into(),
+                method: "POST".into(),
+                path: "/_matrix/client/v3/keys/query".into(),
+                body,
+            }
+        }
+        AnyOutgoingRequest::KeysClaim(r) => {
+            let body = serde_json::to_string(&serde_json::json!({
+                "timeout": r.timeout.map(|d| d.as_millis() as u64).unwrap_or(10_000),
+                "one_time_keys": r.one_time_keys,
+            }))
+            .map_err(|e| e.to_string())?;
+            WireOutgoingRequest {
+                id,
+                kind: "keys_claim".into(),
+                method: "POST".into(),
+                path: "/_matrix/client/v3/keys/claim".into(),
+                body,
+            }
+        }
+        AnyOutgoingRequest::ToDeviceRequest(r) => serialize_to_device(r, &id)?,
+        AnyOutgoingRequest::SignatureUpload(r) => {
+            let body = serde_json::to_string(&r.signed_keys).map_err(|e| e.to_string())?;
+            WireOutgoingRequest {
+                id,
+                kind: "signature_upload".into(),
+                method: "POST".into(),
+                path: "/_matrix/client/v3/keys/signatures/upload".into(),
+                body,
+            }
+        }
+        _ => return Ok(None),
+    };
+    Ok(Some(wire))
+}
+
+fn parse_device_lists(val: &Value) -> DeviceLists {
+    let mut dl = DeviceLists::new();
+    if let Some(arr) = val.get("changed").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if let Ok(uid) = OwnedUserId::try_from(s) {
+                    dl.changed.push(uid);
+                }
+            }
+        }
+    }
+    if let Some(arr) = val.get("left").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(s) = item.as_str() {
+                if let Ok(uid) = OwnedUserId::try_from(s) {
+                    dl.left.push(uid);
+                }
+            }
+        }
+    }
+    dl
+}
+
+fn parse_otk_counts(val: &Value) -> BTreeMap<OneTimeKeyAlgorithm, UInt> {
+    let mut out = BTreeMap::new();
+    if let Some(obj) = val.as_object() {
+        for (k, v) in obj {
+            if let Some(n) = v.as_u64() {
+                let alg = OneTimeKeyAlgorithm::from(k.as_str());
+                if let Some(u) = UInt::new(n) {
+                    out.insert(alg, u);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn parse_unused_fallback_keys(val: &Value) -> Option<Vec<OneTimeKeyAlgorithm>> {
+    let arr = val.as_array()?;
+    let mut out = Vec::new();
+    for item in arr {
+        if let Some(s) = item.as_str() {
+            out.push(OneTimeKeyAlgorithm::from(s));
+        }
+    }
+    Some(out)
+}
+
+fn parse_to_device(val: &Value) -> Vec<Raw<AnyToDeviceEvent>> {
+    let mut out = Vec::new();
+    let Some(events) = val.get("events").and_then(|v| v.as_array()) else {
+        return out;
+    };
+    for ev in events {
+        if let Ok(raw) = serde_json::to_string(ev) {
+            if let Ok(r) = Raw::from_json_string(raw) {
+                out.push(r);
+            }
+        }
+    }
+    out
+}
+
+fn parse_ruma_resp<R: IncomingResponse>(body: &str) -> Result<R, String> {
+    let resp = http::Response::builder()
+        .status(200)
+        .body(body.as_bytes())
+        .map_err(|e| e.to_string())?;
+    R::try_from_http_response(resp).map_err(|e| format!("ruma response parse error: {e:?}"))
+}
+
+fn open_inner(store_dir: &str, user_id: &str, device_id: &str) -> Result<u64, String> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("tokio init failed: {e}"))?;
+    let uid: OwnedUserId =
+        UserId::parse(user_id).map_err(|e| format!("invalid user_id '{user_id}': {e}"))?;
+    let did: OwnedDeviceId = device_id.into();
+    let path = PathBuf::from(store_dir);
+
+    let machine = rt
+        .block_on(async {
+            let store = SqliteCryptoStore::open(&path, None)
+                .await
+                .map_err(|e| format!("crypto store open failed: {e}"))?;
+            OlmMachineBuilder::new(&uid, &did)
+                .with_crypto_store(store)
+                .build()
+                .await
+                .map_err(|e| format!("OlmMachine init failed: {e}"))
+        })?;
+
+    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let handle = std::sync::Arc::new(CryptoHandle {
+        rt,
+        machine,
+        last_error: Mutex::new(String::new()),
+    });
+    handles()
+        .lock()
+        .map_err(|_| "handle table poisoned".to_string())?
+        .insert(id, handle);
+    Ok(id)
+}
+
+fn receive_sync_inner(h: &CryptoHandle, sync_json: &str) -> Result<String, String> {
+    let val: Value =
+        serde_json::from_str(sync_json).map_err(|e| format!("invalid sync JSON: {e}"))?;
+    let to_device_events = val
+        .get("to_device")
+        .map(parse_to_device)
+        .unwrap_or_default();
+    let changed_devices = val
+        .get("device_lists")
+        .map(parse_device_lists)
+        .unwrap_or_default();
+    let otk_counts = val
+        .get("device_one_time_keys_count")
+        .map(parse_otk_counts)
+        .unwrap_or_default();
+    let unused_fallback = val
+        .get("device_unused_fallback_key_types")
+        .and_then(parse_unused_fallback_keys);
+    let next_batch = val
+        .get("next_batch")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+
+    let settings = DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    };
+
+    let (to_device_out, room_keys) = h
+        .rt
+        .block_on(async {
+            let changes = EncryptionSyncChanges {
+                to_device_events,
+                changed_devices: &changed_devices,
+                one_time_keys_counts: &otk_counts,
+                unused_fallback_keys: unused_fallback.as_deref(),
+                next_batch_token: next_batch,
+            };
+            h.machine
+                .receive_sync_changes(changes, &settings)
+                .await
+                .map_err(|e| format!("receive_sync_changes failed: {e}"))
+        })?;
+
+    Ok(serde_json::json!({
+        "to_device_count": to_device_out.len(),
+        "room_keys_received": room_keys.len(),
+    })
+    .to_string())
+}
+
+fn outgoing_requests_inner(h: &CryptoHandle) -> Result<String, String> {
+    let reqs = h
+        .rt
+        .block_on(h.machine.outgoing_requests())
+        .map_err(|e| format!("outgoing_requests failed: {e}"))?;
+    let mut out = Vec::new();
+    for r in reqs {
+        if let Some(w) = encode_outgoing_request(r)? {
+            out.push(w);
+        }
+    }
+    serde_json::to_string(&out).map_err(|e| e.to_string())
+}
+
+fn mark_request_sent_inner(
+    h: &CryptoHandle,
+    req_id: &str,
+    kind: &str,
+    resp_json: &str,
+) -> Result<String, String> {
+    let txn_id: OwnedTransactionId = req_id.into();
+    let body = if resp_json.trim().is_empty() {
+        "{}"
+    } else {
+        resp_json
+    };
+
+    h.rt.block_on(async {
+        match kind {
+            "keys_upload" => {
+                let parsed: KeysUploadResponse = parse_ruma_resp(body)?;
+                h.machine
+                    .mark_request_as_sent(&txn_id, AnyIncomingResponse::KeysUpload(&parsed))
+                    .await
+                    .map_err(|e| format!("mark keys_upload failed: {e}"))?;
+            }
+            "keys_query" => {
+                let parsed: KeysQueryResponse = parse_ruma_resp(body)?;
+                h.machine
+                    .mark_request_as_sent(&txn_id, AnyIncomingResponse::KeysQuery(&parsed))
+                    .await
+                    .map_err(|e| format!("mark keys_query failed: {e}"))?;
+            }
+            "keys_claim" => {
+                let parsed: KeysClaimResponse = parse_ruma_resp(body)?;
+                h.machine
+                    .mark_request_as_sent(&txn_id, AnyIncomingResponse::KeysClaim(&parsed))
+                    .await
+                    .map_err(|e| format!("mark keys_claim failed: {e}"))?;
+            }
+            "to_device" => {
+                let parsed = ToDeviceResponse::new();
+                h.machine
+                    .mark_request_as_sent(&txn_id, AnyIncomingResponse::ToDevice(&parsed))
+                    .await
+                    .map_err(|e| format!("mark to_device failed: {e}"))?;
+            }
+            "signature_upload" => {
+                let parsed: SignatureUploadResponse = parse_ruma_resp(body)?;
+                h.machine
+                    .mark_request_as_sent(&txn_id, AnyIncomingResponse::SignatureUpload(&parsed))
+                    .await
+                    .map_err(|e| format!("mark signature_upload failed: {e}"))?;
+            }
+            other => return Err(format!("unknown outgoing request kind: {other}")),
+        }
+        Ok::<(), String>(())
+    })?;
+
+    Ok(r#"{"ok":true}"#.into())
+}
+
+fn decrypt_event_inner(h: &CryptoHandle, room_id: &str, event_json: &str) -> Result<String, String> {
+    let rid: OwnedRoomId =
+        RoomId::parse(room_id).map_err(|e| format!("invalid room_id '{room_id}': {e}"))?;
+    let raw: Raw<EncryptedEvent> = Raw::from_json_string(event_json.to_string())
+        .map_err(|e| format!("invalid encrypted event JSON: {e}"))?;
+    let settings = DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    };
+    let dec = h
+        .rt
+        .block_on(h.machine.decrypt_room_event(&raw, &rid, &settings))
+        .map_err(|e| format!("decrypt failed: {e}"))?;
+    Ok(dec.event.json().get().to_string())
+}
+
+#[derive(Serialize)]
+struct EncryptResult {
+    encrypted_content: Value,
+    outgoing_requests: Vec<WireOutgoingRequest>,
+}
+
+fn encrypt_event_inner(
+    h: &CryptoHandle,
+    room_id: &str,
+    members_json: &str,
+    event_type: &str,
+    content_json: &str,
+) -> Result<String, String> {
+    let rid: OwnedRoomId =
+        RoomId::parse(room_id).map_err(|e| format!("invalid room_id '{room_id}': {e}"))?;
+    let member_strs: Vec<String> = serde_json::from_str(members_json)
+        .map_err(|e| format!("invalid members JSON: {e}"))?;
+    let mut users: Vec<OwnedUserId> = Vec::with_capacity(member_strs.len());
+    for m in &member_strs {
+        let uid = UserId::parse(m).map_err(|e| format!("invalid member user_id '{m}': {e}"))?;
+        users.push(uid);
+    }
+    let raw_content: Raw<ruma::events::AnyMessageLikeEventContent> =
+        Raw::from_json_string(content_json.to_string())
+            .map_err(|e| format!("invalid content JSON: {e}"))?;
+
+    let (encrypted_raw, outgoing) = h.rt.block_on(async {
+        h.machine
+            .update_tracked_users(users.iter().map(|u| u.as_ref()))
+            .await
+            .map_err(|e| format!("update_tracked_users failed: {e}"))?;
+
+        let mut reqs = Vec::new();
+        if let Some((txn_id, claim_req)) = h
+            .machine
+            .get_missing_sessions(users.iter().map(|u| u.as_ref()))
+            .await
+            .map_err(|e| format!("get_missing_sessions failed: {e}"))?
+        {
+            let body = serde_json::to_string(&serde_json::json!({
+                "timeout": claim_req.timeout.map(|d| d.as_millis() as u64).unwrap_or(10_000),
+                "one_time_keys": claim_req.one_time_keys,
+            }))
+            .map_err(|e| e.to_string())?;
+            reqs.push(WireOutgoingRequest {
+                id: txn_id.to_string(),
+                kind: "keys_claim".into(),
+                method: "POST".into(),
+                path: "/_matrix/client/v3/keys/claim".into(),
+                body,
+            });
+        }
+
+        let share_reqs = h
+            .machine
+            .share_room_key(
+                &rid,
+                users.iter().map(|u| u.as_ref()),
+                EncryptionSettings::default(),
+            )
+            .await
+            .map_err(|e| format!("share_room_key failed: {e}"))?;
+        for sr in share_reqs {
+            let td = sr.as_ref();
+            reqs.push(serialize_to_device(td, &td.txn_id.to_string())?);
+        }
+
+        let encrypted = h
+            .machine
+            .encrypt_room_event_raw(&rid, event_type, &raw_content)
+            .await
+            .map_err(|e| format!("encrypt_room_event_raw failed: {e}"))?;
+
+        Ok::<_, String>((encrypted.content, reqs))
+    })?;
+
+    let enc_val: Value =
+        serde_json::from_str(encrypted_raw.json().get()).map_err(|e| e.to_string())?;
+    serde_json::to_string(&EncryptResult {
+        encrypted_content: enc_val,
+        outgoing_requests: outgoing,
+    })
+    .map_err(|e| e.to_string())
+}
+
+#[derive(Deserialize)]
+struct SecretStorageEncryptedWrapper {
+    encrypted: BTreeMap<String, AesHmacSha2EncryptedData>,
+}
+
+#[derive(Deserialize)]
+struct SecretStorageKeyInfoWrapper {
+    key_id: String,
+    content: Box<serde_json::value::RawValue>,
+}
+
+fn import_backup_inner(
+    h: &CryptoHandle,
+    recovery_key: &str,
+    key_info_json: &str,
+    backup_secret_json: &str,
+    backup_version: &str,
+    room_keys_json: &str,
+) -> Result<String, String> {
+    let key_info_str = key_info_json.trim();
+    let backup_secret_str = backup_secret_json.trim();
+
+    let backup_dec_key = if !key_info_str.is_empty() && !backup_secret_str.is_empty() {
+        let info_wrap: SecretStorageKeyInfoWrapper = serde_json::from_str(key_info_str)
+            .map_err(|e| format!("invalid secret storage key info JSON: {e}"))?;
+        let key_content = SecretStorageKeyEventContent::from_parts(&info_wrap.key_id, &info_wrap.content)
+            .map_err(|e| format!("invalid secret storage key info: {e}"))?;
+        let sss_key = SecretStorageKey::from_account_data(recovery_key.trim(), key_content)
+            .map_err(|e| format!("invalid recovery key: {e}"))?;
+        let wrapper: SecretStorageEncryptedWrapper = serde_json::from_str(backup_secret_str)
+            .map_err(|e| format!("invalid m.megolm_backup.v1 JSON: {e}"))?;
+        let enc_data = wrapper
+            .encrypted
+            .get(sss_key.key_id())
+            .ok_or_else(|| "m.megolm_backup.v1 not encrypted with default recovery key".to_string())?;
+        let secret_name = SecretName::from("m.megolm_backup.v1");
+        let plaintext = sss_key
+            .decrypt(enc_data, &secret_name)
+            .map_err(|e| format!("failed to decrypt backup secret (wrong recovery key?): {e}"))?;
+        let b64_key = std::str::from_utf8(&plaintext)
+            .map_err(|e| format!("decrypted backup key is not UTF-8: {e}"))?
+            .trim();
+        BackupDecryptionKey::from_base64(b64_key)
+            .map_err(|e| format!("invalid backup decryption key: {e}"))?
+    } else {
+        let trimmed = recovery_key.trim();
+        if let Ok(k) = BackupDecryptionKey::from_base64(trimmed) {
+            k
+        } else {
+            let decoded = B64
+                .decode(trimmed)
+                .map_err(|e| format!("could not decode backup key: {e}"))?;
+            let as_b64 = B64.encode(decoded);
+            BackupDecryptionKey::from_base64(&as_b64)
+                .map_err(|e| format!("invalid backup key bytes: {e}"))?
+        }
+    };
+
+    let backup_resp: GetBackupKeysResponse = parse_ruma_resp(room_keys_json)?;
+
+    let mut decrypted_map: BTreeMap<OwnedRoomId, BTreeMap<String, _>> = BTreeMap::new();
+    let mut failed_sessions = 0usize;
+    for (room_id, room_backup) in backup_resp.rooms {
+        let mut sessions = BTreeMap::new();
+        for (session_id, raw_key_data) in room_backup.sessions {
+            let Ok(key_data) = raw_key_data.deserialize() else {
+                failed_sessions += 1;
+                continue;
+            };
+            let Ok(val) = serde_json::to_value(&key_data.session_data) else {
+                failed_sessions += 1;
+                continue;
+            };
+            let (Some(eph), Some(mac), Some(ct)) = (
+                val.get("ephemeral").and_then(|v| v.as_str()),
+                val.get("mac").and_then(|v| v.as_str()),
+                val.get("ciphertext").and_then(|v| v.as_str()),
+            ) else {
+                failed_sessions += 1;
+                continue;
+            };
+            match backup_dec_key.decrypt_v1(eph, mac, ct) {
+                Ok(plain) => {
+                    if let Ok(backed_up) = serde_json::from_str(&plain) {
+                        sessions.insert(session_id, backed_up);
+                    } else {
+                        failed_sessions += 1;
+                    }
+                }
+                Err(_) => {
+                    failed_sessions += 1;
+                }
+            }
+        }
+        if !sessions.is_empty() {
+            decrypted_map.insert(room_id, sessions);
+        }
+    }
+
+    let (imported, total) = h.rt.block_on(async {
+        h.machine
+            .backup_machine()
+            .save_decryption_key(Some(backup_dec_key), Some(backup_version.to_string()))
+            .await
+            .map_err(|e| format!("save_decryption_key failed: {e}"))?;
+        let res = h
+            .machine
+            .backup_machine()
+            .import_backed_up_room_keys(decrypted_map, |_, _| {})
+            .await
+            .map_err(|e| format!("import_backed_up_room_keys failed: {e}"))?;
+        Ok::<_, String>((res.imported_count, res.total_count))
+    })?;
+
+    Ok(serde_json::json!({
+        "imported": imported,
+        "total": total,
+        "failed": failed_sessions,
+    })
+    .to_string())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_open(
+    store_dir_ptr: *const u8,
+    store_dir_len: usize,
+    user_id_ptr: *const u8,
+    user_id_len: usize,
+    device_id_ptr: *const u8,
+    device_id_len: usize,
+    err_ptr: *mut u8,
+    err_cap: usize,
+) -> u64 {
+    let result = (|| {
+        let dir = slice_to_str(store_dir_ptr, store_dir_len)?;
+        let uid = slice_to_str(user_id_ptr, user_id_len)?;
+        let did = slice_to_str(device_id_ptr, device_id_len)?;
+        open_inner(dir, uid, did)
+    })();
+    match result {
+        Ok(id) => id,
+        Err(msg) => {
+            if !err_ptr.is_null() && err_cap > 0 {
+                let bytes = msg.as_bytes();
+                let n = bytes.len().min(err_cap);
+                slice::from_raw_parts_mut(err_ptr, n).copy_from_slice(&bytes[..n]);
+            }
+            0
+        }
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn bm_crypto_close(handle: u64) {
+    if let Ok(mut map) = handles().lock() {
+        map.remove(&handle);
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_last_error(
+    handle: u64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return write_out(b"invalid crypto handle", out_ptr, out_cap);
+    };
+    let msg = h
+        .last_error
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "poisoned error lock".into());
+    write_out(msg.as_bytes(), out_ptr, out_cap)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_receive_sync(
+    handle: u64,
+    sync_ptr: *const u8,
+    sync_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = slice_to_str(sync_ptr, sync_len).and_then(|s| receive_sync_inner(&h, s));
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_outgoing_requests(
+    handle: u64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    match outgoing_requests_inner(&h) {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_mark_request_sent(
+    handle: u64,
+    req_id_ptr: *const u8,
+    req_id_len: usize,
+    kind_ptr: *const u8,
+    kind_len: usize,
+    resp_ptr: *const u8,
+    resp_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = (|| {
+        let rid = slice_to_str(req_id_ptr, req_id_len)?;
+        let kind = slice_to_str(kind_ptr, kind_len)?;
+        let resp = slice_to_str(resp_ptr, resp_len)?;
+        mark_request_sent_inner(&h, rid, kind, resp)
+    })();
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_decrypt_event(
+    handle: u64,
+    room_ptr: *const u8,
+    room_len: usize,
+    ev_ptr: *const u8,
+    ev_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = (|| {
+        let rid = slice_to_str(room_ptr, room_len)?;
+        let ev = slice_to_str(ev_ptr, ev_len)?;
+        decrypt_event_inner(&h, rid, ev)
+    })();
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_encrypt_event(
+    handle: u64,
+    room_ptr: *const u8,
+    room_len: usize,
+    members_ptr: *const u8,
+    members_len: usize,
+    ev_type_ptr: *const u8,
+    ev_type_len: usize,
+    content_ptr: *const u8,
+    content_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = (|| {
+        let rid = slice_to_str(room_ptr, room_len)?;
+        let members = slice_to_str(members_ptr, members_len)?;
+        let ev_type = slice_to_str(ev_type_ptr, ev_type_len)?;
+        let content = slice_to_str(content_ptr, content_len)?;
+        encrypt_event_inner(&h, rid, members, ev_type, content)
+    })();
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_import_backup(
+    handle: u64,
+    rec_key_ptr: *const u8,
+    rec_key_len: usize,
+    key_info_ptr: *const u8,
+    key_info_len: usize,
+    backup_secret_ptr: *const u8,
+    backup_secret_len: usize,
+    version_ptr: *const u8,
+    version_len: usize,
+    room_keys_ptr: *const u8,
+    room_keys_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = (|| {
+        let rk = slice_to_str(rec_key_ptr, rec_key_len)?;
+        let ki = slice_to_str(key_info_ptr, key_info_len)?;
+        let bs = slice_to_str(backup_secret_ptr, backup_secret_len)?;
+        let ver = slice_to_str(version_ptr, version_len)?;
+        let keys = slice_to_str(room_keys_ptr, room_keys_len)?;
+        import_backup_inner(&h, rk, ki, bs, ver, keys)
+    })();
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alice_and_bob_full_e2ee_round_trip_and_persistence() {
+        let alice_dir = tempfile::tempdir().unwrap();
+        let bob_dir = tempfile::tempdir().unwrap();
+
+        let alice_id = open_inner(
+            alice_dir.path().to_str().unwrap(),
+            "@alice:example.org",
+            "ALICEDEV",
+        )
+        .unwrap();
+        let bob_id = open_inner(
+            bob_dir.path().to_str().unwrap(),
+            "@bob:example.org",
+            "BOBDEV",
+        )
+        .unwrap();
+
+        let alice = get_handle(alice_id).unwrap();
+        let bob = get_handle(bob_id).unwrap();
+
+        // Both upload their initial device & one-time keys.
+        let alice_out: Vec<Value> =
+            serde_json::from_str(&outgoing_requests_inner(&alice).unwrap()).unwrap();
+        assert!(alice_out.iter().any(|r| r["kind"] == "keys_upload"));
+        let alice_upload = alice_out
+            .iter()
+            .find(|r| r["kind"] == "keys_upload")
+            .unwrap();
+        let alice_upload_body: Value =
+            serde_json::from_str(alice_upload["body"].as_str().unwrap()).unwrap();
+        mark_request_sent_inner(
+            &alice,
+            alice_upload["id"].as_str().unwrap(),
+            "keys_upload",
+            r#"{"one_time_key_counts":{"signed_curve25519":50}}"#,
+        )
+        .unwrap();
+
+        let bob_out: Vec<Value> =
+            serde_json::from_str(&outgoing_requests_inner(&bob).unwrap()).unwrap();
+        let bob_upload = bob_out
+            .iter()
+            .find(|r| r["kind"] == "keys_upload")
+            .unwrap();
+        mark_request_sent_inner(
+            &bob,
+            bob_upload["id"].as_str().unwrap(),
+            "keys_upload",
+            r#"{"one_time_key_counts":{"signed_curve25519":50}}"#,
+        )
+        .unwrap();
+
+        // Bob tracks Alice and handles keys_query.
+        let room_id = "!secret:example.org";
+        bob.rt
+            .block_on(
+                bob.machine
+                    .update_tracked_users([UserId::parse("@alice:example.org").unwrap().as_ref()]),
+            )
+            .unwrap();
+        let bob_q: Vec<Value> =
+            serde_json::from_str(&outgoing_requests_inner(&bob).unwrap()).unwrap();
+        let q_req = bob_q.iter().find(|r| r["kind"] == "keys_query").unwrap();
+        let query_resp = serde_json::json!({
+            "device_keys": {
+                "@alice:example.org": {
+                    "ALICEDEV": alice_upload_body["device_keys"]
+                }
+            }
+        });
+        mark_request_sent_inner(
+            &bob,
+            q_req["id"].as_str().unwrap(),
+            "keys_query",
+            &query_resp.to_string(),
+        )
+        .unwrap();
+
+        // Bob calls encrypt_event -> gets keys_claim for Alice's OTK, fulfills it, then re-calls encrypt_event.
+        let enc1: Value = serde_json::from_str(
+            &encrypt_event_inner(
+                &bob,
+                room_id,
+                r#"["@alice:example.org","@bob:example.org"]"#,
+                "m.room.message",
+                r#"{"msgtype":"m.text","body":"hello crimson E2EE"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let claim_req = enc1["outgoing_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == "keys_claim")
+            .unwrap();
+        let alice_otks = alice_upload_body["one_time_keys"].as_object().unwrap();
+        let (otk_id, otk_val) = alice_otks.iter().next().unwrap();
+        let claim_resp = serde_json::json!({
+            "one_time_keys": {
+                "@alice:example.org": {
+                    "ALICEDEV": {
+                        otk_id: otk_val
+                    }
+                }
+            }
+        });
+        mark_request_sent_inner(
+            &bob,
+            claim_req["id"].as_str().unwrap(),
+            "keys_claim",
+            &claim_resp.to_string(),
+        )
+        .unwrap();
+
+        // Second call now shares the Megolm room key via to_device and encrypts the message!
+        let enc2: Value = serde_json::from_str(
+            &encrypt_event_inner(
+                &bob,
+                room_id,
+                r#"["@alice:example.org","@bob:example.org"]"#,
+                "m.room.message",
+                r#"{"msgtype":"m.text","body":"hello crimson E2EE"}"#,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let to_dev_reqs: Vec<&Value> = enc2["outgoing_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["kind"] == "to_device")
+            .collect();
+        assert!(!to_dev_reqs.is_empty());
+
+        let mut alice_to_device = Vec::new();
+        for td in &to_dev_reqs {
+            let path = td["path"].as_str().unwrap();
+            let ev_type = path.split('/').nth(5).unwrap();
+            let body: Value = serde_json::from_str(td["body"].as_str().unwrap()).unwrap();
+            if let Some(ev_content) = body["messages"]["@alice:example.org"]["ALICEDEV"].as_object() {
+                alice_to_device.push(serde_json::json!({
+                    "type": ev_type,
+                    "sender": "@bob:example.org",
+                    "content": ev_content,
+                }));
+            }
+            mark_request_sent_inner(&bob, td["id"].as_str().unwrap(), "to_device", "{}").unwrap();
+        }
+
+        // Alice receives Bob's to_device m.room_key event.
+        let sync_for_alice = serde_json::json!({
+            "next_batch": "s1",
+            "to_device": { "events": alice_to_device },
+            "device_lists": { "changed": [], "left": [] },
+            "device_one_time_keys_count": { "signed_curve25519": 49 }
+        });
+        let rx: Value = serde_json::from_str(
+            &receive_sync_inner(&alice, &sync_for_alice.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert!(rx["room_keys_received"].as_u64().unwrap() >= 1);
+
+        // Build full room event and decrypt as Alice!
+        let enc_ev = serde_json::json!({
+            "type": "m.room.encrypted",
+            "event_id": "$enc_msg_1",
+            "sender": "@bob:example.org",
+            "origin_server_ts": 12345,
+            "room_id": room_id,
+            "content": enc2["encrypted_content"],
+        });
+        let dec: Value =
+            serde_json::from_str(&decrypt_event_inner(&alice, room_id, &enc_ev.to_string()).unwrap())
+                .unwrap();
+        assert_eq!(dec["content"]["body"], "hello crimson E2EE");
+
+        // Close and reopen Alice's store from disk — decryption MUST still succeed!
+        drop(alice);
+        bm_crypto_close(alice_id);
+        let alice_reopened_id = open_inner(
+            alice_dir.path().to_str().unwrap(),
+            "@alice:example.org",
+            "ALICEDEV",
+        )
+        .unwrap();
+        let alice_reopened = get_handle(alice_reopened_id).unwrap();
+        let dec2: Value = serde_json::from_str(
+            &decrypt_event_inner(&alice_reopened, room_id, &enc_ev.to_string()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(dec2["content"]["body"], "hello crimson E2EE");
+
+        drop(alice_reopened);
+        drop(bob);
+        bm_crypto_close(alice_reopened_id);
+        bm_crypto_close(bob_id);
+    }
+}

@@ -215,3 +215,75 @@ test "fetch_room_messages hits /messages endpoint with bearer auth and optional 
         assert reqs[1].url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/messages?dir=b&limit=50&from=t123%2Fabc"
     }
 }
+
+test "execute_raw_request and send_encrypted_event hit expected endpoints" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_post(
+            "/_matrix/client/v3/keys/upload",
+            200u16,
+            r#"{"one_time_key_counts":{"signed_curve25519":50}}"#,
+        )
+        http.ClientStubCtrl.on_put(
+            "/_matrix/client/v3/rooms/%21r%3Aexample.org/send/m.room.encrypted/tx1",
+            200u16,
+            r#"{"event_id":"$enc_sent"}"#,
+        )
+        let s = sample_session()
+        let up = execute_raw_request(s, "POST", "/_matrix/client/v3/keys/upload", "{}")?
+        assert up.contains("signed_curve25519")
+        let eid = send_encrypted_event(s, "!r:example.org", "tx1", r#"{"algorithm":"m.megolm.v1.aes-sha2","ciphertext":"abc"}"#)?
+        assert eid == r"$enc_sent"
+    }
+}
+
+test "fetch_joined_members returns list of member user ids" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/rooms/%21r%3Aexample.org/joined_members",
+            200u16,
+            r#"{"joined":{"@alice:example.org":{"display_name":"Alice"},"@bob:example.org":{"display_name":"Bob"}}}"#,
+        )
+        let members = fetch_joined_members(sample_session(), "!r:example.org")?
+        assert members.len() == 2
+        assert members.contains("@alice:example.org")
+        assert members.contains("@bob:example.org")
+    }
+}
+
+test "fetch_backup_bundle loads SSSS metadata, backup version, and room keys" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/user/%40alice%3Aexample.org/account_data/m.secret_storage.default_key",
+            200u16,
+            r#"{"key":"KEY1"}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/user/%40alice%3Aexample.org/account_data/m.secret_storage.key.KEY1",
+            200u16,
+            r#"{"algorithm":"m.secret_storage.v1.aes-hmac-sha2"}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/user/%40alice%3Aexample.org/account_data/m.megolm_backup.v1",
+            200u16,
+            r#"{"encrypted":{"KEY1":{"iv":"a","ciphertext":"b","mac":"c"}}}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/room_keys/version",
+            200u16,
+            r#"{"version":"7"}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/room_keys/keys",
+            200u16,
+            r#"{"rooms":{}}"#,
+        )
+        let b = fetch_backup_bundle(sample_session())?
+        assert b.version == "7"
+        assert b.key_info_json.contains("KEY1")
+        assert b.backup_secret_json.contains("ciphertext")
+        assert b.room_keys_json.contains("rooms")
+    }
+}

@@ -253,11 +253,59 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
     })
 
     v.col("sidebar", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 10.0, style: side_st }) { mut v =>
+        let subtle_st = blood_subtle_btn_style(mut v, p)
+        let danger_st = blood_danger_btn_style(mut v, p)
+        let err_st = v.style(ui.Style {
+            color: .Some(p.scarlet_text)
+            font: ui.Font { size_pt: 11.0 }
+        })
+        let backup_card_st = v.style(ui.Style {
+            bg: .Some(p.surface_elevated)
+            border: .Some(p.border_accent)
+            border_w: 1.0
+            radius: 8.0
+            pad: ui.Insets.all(8.0)
+        })
+        let primary_st = blood_primary_btn_style(mut v, p, s.unlocking_backup)
+
         v.row("brand_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             v.text("app_title", "BLOOD", brand_st)
             blood_badge(mut v, "app_pill", "MATRIX", p.chip_bg, p.bone_text, p.border_accent)
         }
         v.text("self_user", s.client.user_id, muted_st)
+        match s.backup_status {
+            .Some(st_txt) => blood_badge(mut v, "backup_ok", st_txt, p.chip_bg, p.bone_text, p.border_accent)
+            .None => ()
+        }
+        v.button_styled("backup_btn", "Unlock Backup", subtle_st, .ToggleBackupPanel)
+        if s.show_backup_panel {
+            v.col("backup_panel", ui.Box { gap: 6.0, style: backup_card_st }) { mut v =>
+                v.text("rk_lbl", "Element Recovery Key", muted_st)
+                v.row("rk_row", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
+                    let rk_disp = if s.show_recovery_key { s.recovery_key.clone() } else { mask_password(s.recovery_key) }
+                    if s.show_recovery_key {
+                        v.field("rk_input", "Recovery Key", rk_disp, ui.FieldSpec { style: field_st }) { move val =>
+                            Msg.RecoveryKeyChanged(val)
+                        }
+                    } else {
+                        v.field("rk_input", "Recovery Key", rk_disp, ui.FieldSpec { style: field_st }) { move val =>
+                            Msg.RecoveryKeyMaskedChanged(val)
+                        }
+                    }
+                    attach_paste_shortcuts(mut v, .RecoveryKey)
+                    v.on_key(.Enter, ui.Mods {}, .SubmitRecoveryKey)
+                    let rk_tog = if s.show_recovery_key { "Hide" } else { "Show" }
+                    v.button_styled("rk_toggle_btn", rk_tog, subtle_st, .ToggleShowRecoveryKey)
+                }
+                match s.backup_error {
+                    .Some(err) => v.text("rk_err", err, err_st)
+                    .None => ()
+                }
+                let unlock_lbl = if s.unlocking_backup { "Unlocking..." } else { "Unlock Keys" }
+                v.button_styled("rk_submit_btn", unlock_lbl, primary_st, .SubmitRecoveryKey)
+            }
+        }
+        v.button_styled("signout_btn", "Sign Out", danger_st, .SignOut)
         v.field("room_filter", "Filter rooms", s.room_filter, ui.FieldSpec { style: field_st }) { move val =>
             Msg.FilterChanged(val)
         }
@@ -498,7 +546,12 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                         }
 
                         if room.is_encrypted {
-                            v.text("e2ee_note", "This room uses E2EE — decryption & encrypted sending arrive in Milestone 3.", muted_st)
+                            let e2ee_msg = if s.crypto_ready {
+                                "🔒 End-to-end encrypted (unlock backup in sidebar for older history)"
+                            } else {
+                                "🔒 Initializing E2EE..."
+                            }
+                            v.text("e2ee_note", e2ee_msg, muted_st)
                         }
 
                         match s.compose_mode {

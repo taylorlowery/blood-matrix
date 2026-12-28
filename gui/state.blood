@@ -11,6 +11,7 @@ pub enum PasteTarget {
     Homeserver
     Username
     Password
+    RecoveryKey
     RoomFilter
     Composer
 }
@@ -22,19 +23,37 @@ pub enum ComposeMode {
     Edit { event_id: str }
 }
 
+@derive(Eq)
+pub struct EncryptedEventRef {
+    pub room_id: str
+    pub event_id: str
+    pub raw_event_json: str
+}
+
 pub enum Msg {
     HomeserverChanged(str)
     UsernameChanged(str)
     PasswordChanged(str)
     PasswordMaskedChanged(str)
     ToggleShowPassword
+    ToggleBackupPanel
+    RecoveryKeyChanged(str)
+    RecoveryKeyMaskedChanged(str)
+    ToggleShowRecoveryKey
+    SubmitRecoveryKey
+    BackupUnlocked(u64, u64)
+    BackupFailed(str)
     RequestPaste(PasteTarget)
     ClipboardPasted(PasteTarget, str)
     SubmitLogin
+    SavedSessionLoaded(Option<matrix_core.SavedSession>)
     LoginSucceeded(matrix_core.Session)
     LoginFailed(str)
+    SignOut
+    CryptoReady(bool, str)
     SyncApplied(str)
     SyncFailed(str)
+    EventDecrypted(str, str, str)
     HistoryLoaded(str, str)
     HistoryFailed(str, str)
     LoadOlderMessages
@@ -52,14 +71,20 @@ pub enum Msg {
 }
 
 pub enum Action {
+    LoadSavedSession
+    SaveSession { session: matrix_core.Session, next_batch: Option<str> }
+    ClearSession
+    InitCrypto { session: matrix_core.Session }
+    UnlockBackup { session: matrix_core.Session, recovery_key: str }
+    DecryptEvents { events: Vec<EncryptedEventRef> }
     Login { homeserver: str, username: str, password: str }
     Sync { session: matrix_core.Session, since: Option<str> }
     FetchHistory { session: matrix_core.Session, room_id: str, from_token: Option<str> }
     ReadClipboard { target: PasteTarget }
-    SendText { session: matrix_core.Session, room_id: str, txn_id: str, body: str, reply_to: Option<str> }
-    EditText { session: matrix_core.Session, room_id: str, txn_id: str, target_event_id: str, new_body: str }
+    SendText { session: matrix_core.Session, room_id: str, txn_id: str, body: str, reply_to: Option<str>, encrypted: bool }
+    EditText { session: matrix_core.Session, room_id: str, txn_id: str, target_event_id: str, new_body: str, encrypted: bool }
     RedactEvent { session: matrix_core.Session, room_id: str, event_id: str, txn_id: str }
-    SendReaction { session: matrix_core.Session, room_id: str, txn_id: str, event_id: str, key: str }
+    SendReaction { session: matrix_core.Session, room_id: str, txn_id: str, event_id: str, key: str, encrypted: bool }
     SendReadReceipt { session: matrix_core.Session, room_id: str, event_id: str }
     SendTyping { session: matrix_core.Session, room_id: str, typing: bool }
 }
@@ -70,6 +95,13 @@ pub struct AppState {
     pub username: str = ""
     pub password: str = ""
     pub show_password: bool = false
+    pub crypto_ready: bool = false
+    pub show_backup_panel: bool = false
+    pub recovery_key: str = ""
+    pub show_recovery_key: bool = false
+    pub unlocking_backup: bool = false
+    pub backup_status: Option<str> = .None
+    pub backup_error: Option<str> = .None
     pub logging_in: bool = false
     pub login_error: Option<str> = .None
     pub status_error: Option<str> = .None
@@ -174,6 +206,50 @@ fn alloc_txn(mut s: AppState) -> str {
     "bm_$n"
 }
 
+fn is_room_encrypted(s: AppState, room_id: str) -> bool {
+    match s.client.rooms.get_view(room_id) {
+        .Some(r) => r.is_encrypted
+        .None => false
+    }
+}
+
+fn collect_encrypted_events_for_room(s: AppState, room_id: str, mut out: Vec<EncryptedEventRef>) {
+    let .Some(room) = s.client.rooms.get_view(room_id) else { return }
+    for ev in room.timeline {
+        if ev.encrypted && !ev.raw_event_json.is_empty() {
+            out.push(EncryptedEventRef {
+                room_id: room_id.clone()
+                event_id: ev.event_id.clone()
+                raw_event_json: ev.raw_event_json.clone()
+            })
+        }
+    }
+}
+
+fn collect_all_encrypted_events(s: AppState) -> Vec<EncryptedEventRef> {
+    let out: Vec<EncryptedEventRef> = []
+    let rids: Vec<str> = []
+    for k in s.client.rooms.keys_view() {
+        rids.push(k.clone())
+    }
+    for rid in rids {
+        collect_encrypted_events_for_room(s, rid, mut out)
+    }
+    out
+}
+
+fn maybe_queue_decrypt_selected(s: AppState, mut actions: Vec<Action>) {
+    if !s.crypto_ready {
+        return
+    }
+    let .Some(rid) = s.selected_room else { return }
+    let batch: Vec<EncryptedEventRef> = []
+    collect_encrypted_events_for_room(s, rid, mut batch)
+    if !batch.is_empty() {
+        actions.push(Action.DecryptEvents { events: move batch })
+    }
+}
+
 fn maybe_queue_history(mut s: AppState, room_id: str, force: bool, mut actions: Vec<Action>) {
     let .Some(sess) = s.session else { return }
     if s.loading_history_rooms.contains(room_id) {
@@ -264,6 +340,55 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         .ToggleShowPassword => {
             s.show_password = !s.show_password
         }
+        .ToggleBackupPanel => {
+            s.show_backup_panel = !s.show_backup_panel
+            s.backup_error = .None
+        }
+        .RecoveryKeyChanged(v) => {
+            s.recovery_key = v
+            s.backup_error = .None
+        }
+        .RecoveryKeyMaskedChanged(displayed) => {
+            s.recovery_key = apply_masked_password_edit(s.recovery_key, displayed)
+            s.backup_error = .None
+        }
+        .ToggleShowRecoveryKey => {
+            s.show_recovery_key = !s.show_recovery_key
+        }
+        .SubmitRecoveryKey => {
+            let rk = s.recovery_key.trim()
+            if rk.is_empty() {
+                s.backup_error = .Some("Enter your Element Recovery Key.")
+            } else if !s.unlocking_backup {
+                match s.session {
+                    .Some(sess) => {
+                        s.unlocking_backup = true
+                        s.backup_error = .None
+                        actions.push(Action.UnlockBackup {
+                            session: sess.clone()
+                            recovery_key: rk.clone()
+                        })
+                    }
+                    .None => s.backup_error = .Some("Sign in first.")
+                }
+            }
+        }
+        .BackupUnlocked(imported, total) => {
+            s.unlocking_backup = false
+            s.backup_error = .None
+            s.recovery_key = ""
+            s.show_recovery_key = false
+            s.show_backup_panel = false
+            s.backup_status = .Some("Keys: $imported/$total imported")
+            let all_enc = collect_all_encrypted_events(s)
+            if !all_enc.is_empty() {
+                actions.push(Action.DecryptEvents { events: move all_enc })
+            }
+        }
+        .BackupFailed(err) => {
+            s.unlocking_backup = false
+            s.backup_error = .Some(err)
+        }
         .RequestPaste(target) => {
             actions.push(Action.ReadClipboard { target })
         }
@@ -282,6 +407,10 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     .Password => {
                         s.password.push(clean)
                         s.login_error = .None
+                    }
+                    .RecoveryKey => {
+                        s.recovery_key.push(clean)
+                        s.backup_error = .None
                     }
                     .RoomFilter => {
                         s.room_filter.push(clean)
@@ -307,6 +436,23 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                 })
             }
         }
+        .SavedSessionLoaded(opt) => {
+            match opt {
+                .Some(saved) => {
+                    s.client = matrix_core.new_client_state(saved.session.user_id)
+                    s.client.next_batch = saved.next_batch.clone()
+                    s.session = .Some(saved.session.clone())
+                    s.screen = Screen.Chat
+                    s.status_error = .None
+                    actions.push(Action.InitCrypto { session: saved.session.clone() })
+                    actions.push(Action.Sync {
+                        session: saved.session
+                        since: saved.next_batch
+                    })
+                }
+                .None => ()
+            }
+        }
         .LoginSucceeded(sess) => {
             s.logging_in = false
             s.login_error = .None
@@ -317,12 +463,38 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.loading_history_rooms = Set.new()
             s.session = .Some(sess.clone())
             s.screen = Screen.Chat
+            actions.push(Action.SaveSession { session: sess.clone(), next_batch: .None })
+            actions.push(Action.InitCrypto { session: sess.clone() })
             actions.push(Action.Sync { session: sess, since: .None })
         }
         .LoginFailed(err) => {
             s.logging_in = false
             s.login_error = .Some(err)
             s.screen = Screen.Login
+        }
+        .SignOut => {
+            s.screen = Screen.Login
+            s.session = .None
+            s.client = matrix_core.new_client_state("")
+            s.selected_room = .None
+            s.composer = ""
+            s.compose_mode = .Normal
+            s.loading_history_rooms = Set.new()
+            s.crypto_ready = false
+            s.show_backup_panel = false
+            s.recovery_key = ""
+            s.backup_status = .None
+            s.backup_error = .None
+            s.status_error = .None
+            actions.push(Action.ClearSession)
+        }
+        .CryptoReady(ok, err) => {
+            s.crypto_ready = ok
+            if !ok && !err.is_empty() {
+                s.status_error = .Some("E2EE init failed: $err")
+            } else if ok {
+                maybe_queue_decrypt_selected(s, mut actions)
+            }
         }
         .SyncApplied(raw_json) => {
             let res = try { matrix_core.apply_sync_json(mut s.client, raw_json)? }
@@ -337,14 +509,21 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                             maybe_queue_history(mut s, first_rid, false, mut actions)
                         }
                     }
+                    maybe_queue_decrypt_selected(s, mut actions)
                 }
                 .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
             }
             match s.session {
-                .Some(sess) => actions.push(Action.Sync {
-                    session: sess.clone()
-                    since: s.client.next_batch.clone()
-                })
+                .Some(sess) => {
+                    actions.push(Action.SaveSession {
+                        session: sess.clone()
+                        next_batch: s.client.next_batch.clone()
+                    })
+                    actions.push(Action.Sync {
+                        session: sess.clone()
+                        since: s.client.next_batch.clone()
+                    })
+                }
                 .None => ()
             }
         }
@@ -358,11 +537,27 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                 .None => ()
             }
         }
+        .EventDecrypted(room_id, event_id, dec_json) => {
+            let res = try { matrix_core.apply_decrypted_event(mut s.client, room_id, event_id, dec_json)? }
+            match res {
+                .Ok(_) => ()
+                .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
+            }
+        }
         .HistoryLoaded(room_id, raw_json) => {
             let _ = s.loading_history_rooms.remove(room_id)
-            let res = try { matrix_core.apply_messages_json(mut s.client, room_id, raw_json)? }
+            let res = try { matrix_core.apply_messages_json(mut s.client, room_id.clone(), raw_json)? }
             match res {
-                .Ok(_) => s.status_error = .None
+                .Ok(_) => {
+                    s.status_error = .None
+                    if s.crypto_ready {
+                        let batch: Vec<EncryptedEventRef> = []
+                        collect_encrypted_events_for_room(s, room_id, mut batch)
+                        if !batch.is_empty() {
+                            actions.push(Action.DecryptEvents { events: move batch })
+                        }
+                    }
+                }
                 .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
             }
         }
@@ -380,6 +575,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.selected_room = .Some(room_id.clone())
             s.compose_mode = .Normal
             maybe_queue_history(mut s, room_id.clone(), false, mut actions)
+            maybe_queue_decrypt_selected(s, mut actions)
             match s.session {
                 .Some(sess) => {
                     match s.client.rooms.get_view(room_id) {
@@ -451,6 +647,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                         match s.selected_room {
                             .Some(rid) => {
                                 let txn = alloc_txn(mut s)
+                                let enc = is_room_encrypted(s, rid)
                                 match s.compose_mode {
                                     .Normal => actions.push(Action.SendText {
                                         session: sess.clone()
@@ -458,6 +655,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                                         txn_id: txn
                                         body: text.clone()
                                         reply_to: .None
+                                        encrypted: enc
                                     })
                                     .Reply { event_id } => actions.push(Action.SendText {
                                         session: sess.clone()
@@ -465,6 +663,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                                         txn_id: txn
                                         body: text.clone()
                                         reply_to: .Some(event_id.clone())
+                                        encrypted: enc
                                     })
                                     .Edit { event_id } => actions.push(Action.EditText {
                                         session: sess.clone()
@@ -472,6 +671,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                                         txn_id: txn
                                         target_event_id: event_id.clone()
                                         new_body: text.clone()
+                                        encrypted: enc
                                     })
                                 }
                                 s.composer = ""
@@ -490,12 +690,14 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     match s.selected_room {
                         .Some(rid) => {
                             let txn = alloc_txn(mut s)
+                            let enc = is_room_encrypted(s, rid)
                             actions.push(Action.SendReaction {
                                 session: sess.clone()
                                 room_id: rid.clone()
                                 txn_id: txn
                                 event_id
                                 key
+                                encrypted: enc
                             })
                         }
                         .None => ()

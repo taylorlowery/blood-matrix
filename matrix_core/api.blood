@@ -289,3 +289,141 @@ pub fn fetch_room_messages(
         e => fail MatrixError.Decode { detail: e.describe() }
     }
 }
+
+@derive(Eq, Show)
+pub struct BackupBundle {
+    pub key_info_json: str = ""
+    pub backup_secret_json: str = ""
+    pub version: str = ""
+    pub room_keys_json: str = ""
+}
+
+fn parse_http_method(method: str) -> http.Method fails { MatrixError } {
+    if method == "GET" {
+        .Get
+    } else if method == "POST" {
+        .Post
+    } else if method == "PUT" {
+        .Put
+    } else if method == "DELETE" {
+        .Delete
+    } else if method == "PATCH" {
+        .Patch
+    } else {
+        fail MatrixError.InvalidUrl { detail: "unsupported HTTP method: $method" }
+    }
+}
+
+pub fn execute_raw_request(
+    session: Session,
+    method: str,
+    path: str,
+    body: str,
+) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let url = "$base$path"
+    let m = parse_http_method(method)?
+    let req = build_auth_request(m, url, session.access_token)?
+    let final_req = if !body.is_empty() && m != .Get {
+        req.with_json_body(body)
+    } else {
+        move req
+    }
+    let resp = execute_checked(final_req)?
+    try { resp.text()? } catch {
+        e => fail MatrixError.Decode { detail: e.describe() }
+    }
+}
+
+pub fn send_encrypted_event(
+    session: Session,
+    room_id: str,
+    txn_id: str,
+    encrypted_content_json: str,
+) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let t_enc = url_encode_segment(txn_id)
+    let url = "$base/_matrix/client/v3/rooms/$r_enc/send/m.room.encrypted/$t_enc"
+    let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(encrypted_content_json)
+    let resp = execute_checked(req)?
+    parse_event_id_response(resp)?
+}
+
+pub fn fetch_joined_members(session: Session, room_id: str) -> Vec<str> needs { http.Call } fails { MatrixError } {
+    let r_enc = url_encode_segment(room_id)
+    let body = execute_raw_request(session, "GET", "/_matrix/client/v3/rooms/$r_enc/joined_members", "")?
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let joined_opt = cur.opt_field("joined") ?? .None
+    let out: Vec<str> = []
+    match joined_opt {
+        .Some(j_in) => {
+            let j = j_in
+            loop {
+                let fld = j.next_field() ?? .None
+                let .Some(f) = fld else { break }
+                let uid = f.key_str() ?? ""
+                if !uid.is_empty() {
+                    out.push(uid)
+                }
+            }
+        }
+        .None => ()
+    }
+    out
+}
+
+pub fn fetch_backup_bundle(session: Session) -> BackupBundle needs { http.Call } fails { MatrixError } {
+    let u_enc = url_encode_segment(session.user_id)
+    let ver_body = execute_raw_request(session, "GET", "/_matrix/client/v3/room_keys/version", "")?
+    let vb = std.bytes.of_str(ver_body)
+    let vc = std.json.Cursor.new(vb.view_of())
+    let version = try { vc.field("version")?.as_str()? } catch {
+        std.json.Bad { .. } => fail MatrixError.MissingField { name: "version" }
+    }
+    let v_enc = url_encode_segment(version)
+    let room_keys_json = execute_raw_request(session, "GET", "/_matrix/client/v3/room_keys/keys?version=$v_enc", "")?
+
+    // SSSS account data is optional if user passes a raw base64 backup decryption key.
+    let key_info_json = ""
+    let backup_secret_json = ""
+    let dk_res = try {
+        execute_raw_request(session, "GET", "/_matrix/client/v3/user/$u_enc/account_data/m.secret_storage.default_key", "")?
+    }
+    match dk_res {
+        .Ok(dk_body) => {
+            let dkb = std.bytes.of_str(dk_body)
+            let dkc = std.json.Cursor.new(dkb.view_of())
+            let kid = dkc.str_or("key", "") ?? ""
+            if !kid.is_empty() {
+                let kid_enc = url_encode_segment(kid)
+                let ki_res = try {
+                    execute_raw_request(session, "GET", "/_matrix/client/v3/user/$u_enc/account_data/m.secret_storage.key.$kid_enc", "")?
+                }
+                match ki_res {
+                    .Ok(ki_body) => {
+                        let enc_kid = std.json.encode(kid)
+                        key_info_json = "{\"key_id\":$enc_kid,\"content\":$ki_body}"
+                    }
+                    .Err(_) => ()
+                }
+                let bs_res = try {
+                    execute_raw_request(session, "GET", "/_matrix/client/v3/user/$u_enc/account_data/m.megolm_backup.v1", "")?
+                }
+                match bs_res {
+                    .Ok(bs_body) => backup_secret_json = bs_body
+                    .Err(_) => ()
+                }
+            }
+        }
+        .Err(_) => ()
+    }
+
+    BackupBundle {
+        key_info_json
+        backup_secret_json
+        version
+        room_keys_json
+    }
+}

@@ -89,11 +89,24 @@ test "valid login submit emits Login action and LoginSucceeded switches to chat"
     assert !s.logging_in
     assert s.login_error.is_none()
     assert s.password == ""
-    assert post_acts.len() == 1
-    match post_acts[0] {
-        .Sync { since, .. } => assert since.is_none()
-        _ => assert false
+    assert post_acts.len() == 3
+    let saw_save = false
+    let saw_crypto = false
+    let saw_sync = false
+    for pa in post_acts {
+        match pa {
+            .SaveSession { .. } => saw_save = true
+            .InitCrypto { .. } => saw_crypto = true
+            .Sync { since, .. } => {
+                assert since.is_none()
+                saw_sync = true
+            }
+            _ => ()
+        }
     }
+    assert saw_save
+    assert saw_crypto
+    assert saw_sync
 }
 
 test "LoginFailed stays on login and displays error" {
@@ -295,4 +308,76 @@ test "selecting a room triggers history fetch once and LoadOlderMessages paginat
         }
         _ => assert false
     }
+}
+
+test "SavedSessionLoaded restores chat session, initializes crypto, and SignOut clears it" {
+    let s = initial_state()
+    let saved = matrix_core.SavedSession {
+        session: test_session()
+        next_batch: .Some("saved_b1")
+    }
+    let acts = reduce(mut s, .SavedSessionLoaded(.Some(saved)))
+    assert s.screen == Screen.Chat
+    assert s.client.next_batch == .Some("saved_b1")
+    let saw_crypto = false
+    let saw_sync = false
+    for a in acts {
+        match a {
+            .InitCrypto { .. } => saw_crypto = true
+            .Sync { since, .. } => {
+                assert since == .Some("saved_b1")
+                saw_sync = true
+            }
+            _ => ()
+        }
+    }
+    assert saw_crypto
+    assert saw_sync
+
+    let out_acts = reduce(mut s, .SignOut)
+    assert s.screen == Screen.Login
+    assert s.session.is_none()
+    assert s.client.rooms.is_empty()
+    let saw_clear = false
+    for a in out_acts {
+        match a {
+            .ClearSession => saw_clear = true
+            _ => ()
+        }
+    }
+    assert saw_clear
+}
+
+test "EventDecrypted replaces encrypted placeholder in place" {
+    let enc_sync = r#"{"next_batch":"s1","rooms":{"join":{"!sec:example.org":{"state":{"events":[{"type":"m.room.encryption","content":{"algorithm":"m.megolm.v1.aes-sha2"}}]},"timeline":{"events":[{"event_id":"$e1","type":"m.room.encrypted","sender":"@bob:example.org","origin_server_ts":500,"content":{"algorithm":"m.megolm.v1.aes-sha2","session_id":"s1","ciphertext":"xyz"}}]}}}}"#
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let _ = reduce(mut s, .SyncApplied(enc_sync))
+    let dec_json = r#"{"event_id":"$e1","type":"m.room.message","sender":"@bob:example.org","origin_server_ts":500,"content":{"msgtype":"m.text","body":"top secret"}}"#
+    let _ = reduce(mut s, .EventDecrypted("!sec:example.org", r"$e1", dec_json))
+    let room = s.client.rooms.get("!sec:example.org")?
+    assert !room.timeline[0].encrypted
+    assert room.timeline[0].body == "top secret"
+}
+
+test "backup unlock panel toggles, accepts masked recovery key, and triggers UnlockBackup" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    assert !s.show_backup_panel
+    let _ = reduce(mut s, .ToggleBackupPanel)
+    assert s.show_backup_panel
+
+    let _ = reduce(mut s, .RecoveryKeyChanged("EsTD test key"))
+    let acts = reduce(mut s, .SubmitRecoveryKey)
+    assert s.unlocking_backup
+    assert acts.len() == 1
+    match acts[0] {
+        .UnlockBackup { recovery_key, .. } => assert recovery_key == "EsTD test key"
+        _ => assert false
+    }
+
+    let _ = reduce(mut s, .BackupUnlocked(12, 15))
+    assert !s.unlocking_backup
+    assert s.backup_status.is_some()
+    assert s.recovery_key == ""
 }

@@ -1,0 +1,237 @@
+namespace matrix_crypto
+
+shareable extern service CryptoFfi {
+    fn open(store_dir: [u8], user_id: [u8], device_id: [u8], mut err_out: [u8]) -> u64 = "bm_crypto_open"
+    fn close(handle: u64) = "bm_crypto_close"
+    fn last_error(handle: u64, mut out: [u8]) -> i64 = "bm_crypto_last_error"
+    fn receive_sync(handle: u64, sync_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_receive_sync"
+    fn outgoing_requests(handle: u64, mut out: [u8]) -> i64 = "bm_crypto_outgoing_requests"
+    fn mark_request_sent(handle: u64, req_id: [u8], kind: [u8], resp_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_mark_request_sent"
+    fn decrypt_event(handle: u64, room_id: [u8], event_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_decrypt_event"
+    fn encrypt_event(handle: u64, room_id: [u8], members_json: [u8], ev_type: [u8], content_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_encrypt_event"
+    fn import_backup(handle: u64, recovery_key: [u8], key_info_json: [u8], backup_secret_json: [u8], backup_version: [u8], room_keys_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_import_backup"
+}
+
+@derive(Copy, Eq)
+pub struct CryptoHandle {
+    priv id: u64 = 0
+}
+
+pub fn CryptoHandle.is_valid(h: CryptoHandle) -> bool {
+    h.id != 0
+}
+
+fn read_utf8_prefix(buf_bytes: [u8], len: u64) -> str {
+    let n = if len <= buf_bytes.len() { len } else { buf_bytes.len() }
+    std.text.from_utf8_slice(buf_bytes[0..n]) ?? ""
+}
+
+fn last_err_string(h: CryptoHandle) -> str needs { CryptoFfi } {
+    let b: Vec<u8> = Vec.filled(512, 0u8)
+    let needed = CryptoFfi.last_error(h.id, mut b.items.slice_mut(0, 512))
+    if needed <= 0 {
+        return "crypto error"
+    }
+    let n = needed.to_u64()
+    if n <= 512 {
+        return read_utf8_prefix(b.view_of(), n)
+    }
+    let big: Vec<u8> = Vec.filled(n, 0u8)
+    let got = CryptoFfi.last_error(h.id, mut big.items.slice_mut(0, n))
+    if got <= 0 {
+        "crypto error"
+    } else {
+        read_utf8_prefix(big.view_of(), got.to_u64())
+    }
+}
+
+pub fn open(store_dir: str, user_id: str, device_id: str) -> Result<CryptoHandle, str> needs { CryptoFfi } {
+    let dir_b = std.bytes.of_str(store_dir)
+    let uid_b = std.bytes.of_str(user_id)
+    let did_b = std.bytes.of_str(device_id)
+    let err_b: Vec<u8> = Vec.filled(512, 0u8)
+    let id = CryptoFfi.open(dir_b.view_of(), uid_b.view_of(), did_b.view_of(), mut err_b.items.slice_mut(0, 512))
+    if id == 0 {
+        let msg = read_utf8_prefix(err_b.view_of(), 512).trim()
+        // Trim trailing NULs
+        let end: u64 = 0
+        for i in 0..err_b.len() {
+            if err_b[i] == 0u8 {
+                break
+            }
+            end = i + 1
+        }
+        let clean = read_utf8_prefix(err_b.view_of(), end)
+        if clean.is_empty() {
+            .Err(if msg.is_empty() { "failed to open crypto store" } else { msg })
+        } else {
+            .Err(clean)
+        }
+    } else {
+        .Ok(CryptoHandle { id })
+    }
+}
+
+pub fn close(h: CryptoHandle) needs { CryptoFfi } {
+    if h.id != 0 {
+        CryptoFfi.close(h.id)
+    }
+}
+
+pub fn outgoing_requests(h: CryptoHandle) -> Result<str, str> needs { CryptoFfi } {
+    let cap: u64 = 8192
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.outgoing_requests(h.id, mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.outgoing_requests(h.id, mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn receive_sync(h: CryptoHandle, sync_json: str) -> Result<str, str> needs { CryptoFfi } {
+    let sb = std.bytes.of_str(sync_json)
+    let cap: u64 = 1024
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.receive_sync(h.id, sb.view_of(), mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.receive_sync(h.id, sb.view_of(), mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn mark_request_sent(h: CryptoHandle, req_id: str, kind: str, resp_json: str) -> Result<str, str> needs { CryptoFfi } {
+    let rb = std.bytes.of_str(req_id)
+    let kb = std.bytes.of_str(kind)
+    let pb = std.bytes.of_str(resp_json)
+    let cap: u64 = 256
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.mark_request_sent(h.id, rb.view_of(), kb.view_of(), pb.view_of(), mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.mark_request_sent(h.id, rb.view_of(), kb.view_of(), pb.view_of(), mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn decrypt_event(h: CryptoHandle, room_id: str, event_json: str) -> Result<str, str> needs { CryptoFfi } {
+    let rb = std.bytes.of_str(room_id)
+    let eb = std.bytes.of_str(event_json)
+    let cap: u64 = 4096
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.decrypt_event(h.id, rb.view_of(), eb.view_of(), mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.decrypt_event(h.id, rb.view_of(), eb.view_of(), mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn encrypt_event(h: CryptoHandle, room_id: str, members_json: str, ev_type: str, content_json: str) -> Result<str, str> needs { CryptoFfi } {
+    let rb = std.bytes.of_str(room_id)
+    let mb = std.bytes.of_str(members_json)
+    let tb = std.bytes.of_str(ev_type)
+    let cb = std.bytes.of_str(content_json)
+    let cap: u64 = 16384
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.encrypt_event(h.id, rb.view_of(), mb.view_of(), tb.view_of(), cb.view_of(), mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.encrypt_event(h.id, rb.view_of(), mb.view_of(), tb.view_of(), cb.view_of(), mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn import_backup(
+    h: CryptoHandle,
+    recovery_key: str,
+    key_info_json: str,
+    backup_secret_json: str,
+    backup_version: str,
+    room_keys_json: str,
+) -> Result<str, str> needs { CryptoFfi } {
+    let rkb = std.bytes.of_str(recovery_key)
+    let kib = std.bytes.of_str(key_info_json)
+    let bsb = std.bytes.of_str(backup_secret_json)
+    let vb = std.bytes.of_str(backup_version)
+    let kb = std.bytes.of_str(room_keys_json)
+    let cap: u64 = 1024
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.import_backup(
+        h.id,
+        rkb.view_of(),
+        kib.view_of(),
+        bsb.view_of(),
+        vb.view_of(),
+        kb.view_of(),
+        mut b.items.slice_mut(0, cap),
+    )
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.import_backup(
+        h.id,
+        rkb.view_of(),
+        kib.view_of(),
+        bsb.view_of(),
+        vb.view_of(),
+        kb.view_of(),
+        mut big.items.slice_mut(0, need),
+    )
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}

@@ -1,0 +1,20 @@
+namespace matrix_crypto
+
+test "crypto machine opens temp store and emits initial keys_upload request" {
+    provide { std.sys.Host, CryptoFfi } {
+        let dir = std.r#test.TempDir.with_prefix("bm_crypto_test_")?
+        defer std.r#test.TempDir.close(move dir)?
+        let res = open(dir.path(), "@alice:example.org", "DEV1")
+        match res {
+            .Ok(h) => {
+                defer close(h)
+                assert h.is_valid()
+                match outgoing_requests(h) {
+                    .Ok(reqs) => assert reqs.contains("keys_upload")
+                    .Err(_) => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+}

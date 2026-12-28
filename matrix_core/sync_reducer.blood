@@ -247,12 +247,15 @@ fn parse_timeline_event(mut room: RoomState, ev: std.json.Cursor) -> Option<Time
             return .None
         }
         let sid = content.str_or("session_id", "") ?? ""
+        let raw_ev_bytes = ev.raw() ?? []
+        let raw_ev_json = std.text.from_utf8_slice(raw_ev_bytes) ?? ""
         let parsed = TimelineEvent {
             event_id
             sender
             origin_server_ts: ts
             encrypted: true
             session_id: sid
+            raw_event_json: raw_ev_json
         }
         return .Some(apply_pending_to_event(mut room, parsed))
     }
@@ -574,6 +577,84 @@ pub fn apply_messages_json(mut st: ClientState, room_id: str, raw_json: str) fai
         .None => {
             room.has_more_history = false
         }
+    }
+
+    st.rooms.insert(room_id.clone(), move room)
+}
+
+fn remove_timeline_at(mut room: RoomState, idx: u64) {
+    let next: Vec<TimelineEvent> = []
+    for i in 0..room.timeline.len() {
+        if i != idx {
+            next.push(room.timeline[i].clone())
+        }
+    }
+    room.timeline = move next
+}
+
+pub fn apply_decrypted_event(mut st: ClientState, room_id: str, event_id: str, decrypted_json: str) fails { MatrixError } {
+    let .Some(room) = st.rooms.remove(room_id) else { return }
+    let bytes = std.bytes.of_str(decrypted_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let kind = try { cur.str_or("type", "")? } catch {
+        std.json.Bad { .. } => {
+            st.rooms.insert(room_id.clone(), move room)
+            fail decode_err("invalid decrypted event JSON")
+        }
+    }
+
+    if kind == "m.room.message" {
+        let content_opt = cur.opt_field("content") ?? .None
+        match content_opt {
+            .Some(content) => {
+                let rel_opt = content.opt_field("m.relates_to") ?? .None
+                let is_edit = match rel_opt {
+                    .Some(rel) => (rel.str_or("rel_type", "") ?? "") == "m.replace"
+                    .None => false
+                }
+                if is_edit {
+                    // Remove the placeholder encrypted row and apply the edit to its target!
+                    match event_index(room, event_id) {
+                        .Some(idx) => remove_timeline_at(mut room, idx)
+                        .None => ()
+                    }
+                    apply_timeline_event(mut room, cur)
+                    st.rooms.insert(room_id.clone(), move room)
+                    return
+                }
+                match event_index(room, event_id) {
+                    .Some(idx) => {
+                        let ev = room.timeline[idx].clone()
+                        ev.encrypted = false
+                        ev.raw_event_json = ""
+                        ev.body = content.str_or("body", "") ?? ""
+                        ev.formatted_body = content.opt_str("formatted_body") ?? .None
+                        let reply_opt: Option<str> = match rel_opt {
+                            .Some(rel) => {
+                                match rel.opt_field("m.in_reply_to") ?? .None {
+                                    .Some(ir) => {
+                                        let r = ir.str_or("event_id", "") ?? ""
+                                        if r.is_empty() { Option<str>.None } else { .Some(r) }
+                                    }
+                                    .None => Option<str>.None
+                                }
+                            }
+                            .None => Option<str>.None
+                        }
+                        ev.reply_to_event_id = reply_opt
+                        room.timeline[idx] = apply_pending_to_event(mut room, ev)
+                    }
+                    .None => apply_timeline_event(mut room, cur)
+                }
+            }
+            .None => ()
+        }
+    } else if kind == "m.reaction" || kind == "m.room.redaction" {
+        match event_index(room, event_id) {
+            .Some(idx) => remove_timeline_at(mut room, idx)
+            .None => ()
+        }
+        apply_timeline_event(mut room, cur)
     }
 
     st.rooms.insert(room_id.clone(), move room)

@@ -2,7 +2,8 @@ Package {
     name: "gui"
     entry: "gui.main"
     deps: [
-        Dep { name: "matrix_core", source: .Path { path: "../matrix_core" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "matrix_core", source: .Path { path: "../matrix_core" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "matrix_crypto", source: .Path { path: "../matrix_crypto" }, allow_ffi: true }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
 }

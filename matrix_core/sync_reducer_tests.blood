@@ -512,3 +512,46 @@ test "apply_messages_json keeps edits and reactions consistent with newer timeli
     assert room.timeline[0].edited
     assert reaction_count(room.timeline[0], "❤️") == 1
 }
+
+test "sync preserves raw_event_json on encrypted events and apply_decrypted_event replaces placeholder" {
+    let payload = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!sec:example.org": {
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$e1",
+                  "type": "m.room.encrypted",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 500,
+                  "content": {"algorithm": "m.megolm.v1.aes-sha2", "session_id": "s1", "ciphertext": "xyz"}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let decrypted = r#"{
+      "event_id": "$e1",
+      "type": "m.room.message",
+      "sender": "@bob:example.org",
+      "origin_server_ts": 500,
+      "content": {"msgtype": "m.text", "body": "decrypted hello!"}
+    }"#
+
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, payload)?
+    let before = st.rooms.get("!sec:example.org")?
+    assert before.timeline[0].encrypted
+    assert before.timeline[0].raw_event_json.contains("ciphertext")
+
+    apply_decrypted_event(mut st, "!sec:example.org", r"$e1", decrypted)?
+    let after = st.rooms.get("!sec:example.org")?
+    assert after.timeline.len() == 1
+    assert !after.timeline[0].encrypted
+    assert after.timeline[0].body == "decrypted hello!"
+    assert after.timeline[0].raw_event_json == ""
+}

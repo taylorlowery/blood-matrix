@@ -1,0 +1,155 @@
+namespace matrix_core
+
+@derive(Eq, Show)
+pub struct SavedSession {
+    pub session: Session
+    pub next_batch: Option<str> = .None
+}
+
+@derive(sql.Row)
+priv struct SessionRow {
+    homeserver: str
+    user_id: str
+    device_id: str
+    access_token: str
+    next_batch: str
+}
+
+@derive(sql.Row)
+priv struct KvRow {
+    val: str
+}
+
+pub fn init_store_schema() needs { sql.Db } fails { sql.Error } {
+    sql.exec_script(
+        "CREATE TABLE IF NOT EXISTS session (id INTEGER PRIMARY KEY CHECK (id = 1), homeserver TEXT NOT NULL, user_id TEXT NOT NULL, device_id TEXT NOT NULL, access_token TEXT NOT NULL, next_batch TEXT NOT NULL); CREATE TABLE IF NOT EXISTS kv_state (key TEXT PRIMARY KEY, val TEXT NOT NULL);"
+    )?
+}
+
+pub fn store_save_session(session: Session, next_batch: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let nb = match next_batch {
+        .Some(t) => t.clone()
+        .None => ""
+    }
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO session (id, homeserver, user_id, device_id, access_token, next_batch) VALUES (1, ?, ?, ?, ?, ?)",
+        [
+            sql.text(session.homeserver),
+            sql.text(session.user_id),
+            sql.text(session.device_id),
+            sql.text(session.access_token),
+            sql.text(nb),
+        ],
+    )?
+}
+
+pub fn store_load_session() -> Option<SavedSession> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<SessionRow>(
+        "SELECT homeserver, user_id, device_id, access_token, next_batch FROM session WHERE id = 1",
+        [],
+    )?
+    if rows.is_empty() {
+        return .None
+    }
+    let r = rows[0].clone()
+    let nb: Option<str> = if r.next_batch.is_empty() { .None } else { .Some(r.next_batch) }
+    .Some(SavedSession {
+        session: Session {
+            homeserver: r.homeserver
+            user_id: r.user_id
+            device_id: r.device_id
+            access_token: r.access_token
+        }
+        next_batch: nb
+    })
+}
+
+pub fn store_clear_session() needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec("DELETE FROM session WHERE id = 1", [])?
+}
+
+pub fn store_save_kv(key: str, val: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql.exec(
+        "INSERT OR REPLACE INTO kv_state (key, val) VALUES (?, ?)",
+        [sql.text(key), sql.text(val)],
+    )?
+}
+
+pub fn store_load_kv(key: str) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    let rows = sql.query_as<KvRow>(
+        "SELECT val FROM kv_state WHERE key = ?",
+        [sql.text(key)],
+    )?
+    if rows.is_empty() {
+        .None
+    } else {
+        .Some(rows[0].val.clone())
+    }
+}
+
+pub fn default_data_dir() -> str needs { std.sys.Env } {
+    match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(xdg) => {
+            if !xdg.is_empty() {
+                return std.path.join(xdg, "blood-matrix")
+            }
+        }
+        .None => ()
+    }
+    match std.sys.Env.var("HOME") {
+        .Some(home) => {
+            if !home.is_empty() {
+                return std.path.join(std.path.join(home, ".local/share"), "blood-matrix")
+            }
+        }
+        .None => ()
+    }
+    ".blood-matrix"
+}
+
+pub fn ensure_data_dir(dir: str) -> Result<(), str> needs { std.sys.Fs } {
+    let res = try { std.sys.Fs.make_dir_all(dir)? }
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("mkdir failed: $e")
+    }
+}
+
+pub fn live_store_load_session(db_path: str) -> Result<Option<SavedSession>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let res = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            init_store_schema()?
+            store_load_session()?
+        }
+    }
+    match res {
+        .Ok(opt) => .Ok(opt)
+        .Err(e) => .Err("DB load failed: $e")
+    }
+}
+
+pub fn live_store_save_session(db_path: str, session: Session, next_batch: Option<str>) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let res = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            init_store_schema()?
+            store_save_session(session, next_batch)?
+        }
+    }
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("DB save failed: $e")
+    }
+}
+
+pub fn live_store_clear_session(db_path: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let res = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            init_store_schema()?
+            store_clear_session()?
+        }
+    }
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("DB clear failed: $e")
+    }
+}

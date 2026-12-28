@@ -35,6 +35,7 @@ pub struct TimelineEvent {
     pub redacted: bool = false
     pub encrypted: bool = false
     pub session_id: str = ""
+    pub raw_event_json: str = ""
     pub reactions: Vec<ReactionGroup> = []
 }
 
