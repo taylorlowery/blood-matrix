@@ -900,7 +900,24 @@ fn draw_message_body_content(
     } else if (ev.msgtype == "m.image" || ev.msgtype == "m.sticker") && !ev.media_url.is_empty() {
         match media_images.get_view(ev.media_url) {
             .Some(mi) => {
-                v.image("media_img", ui.Size { w: mi.width, h: mi.height }, mi.image)
+                let img_wrap_st = v.style(ui.Style {
+                    border: .Some(p.border)
+                    hover_border: .Some(p.crimson)
+                    border_w: 1.0
+                    radius: 6.0
+                    clip_children: true
+                })
+                v.row("media_open_btn", ui.Box { w: .Hug, style: img_wrap_st }) { mut v =>
+                    v.image("media_img", ui.Size { w: mi.width, h: mi.height }, mi.image)
+                }
+                v.describe(0u8, "View full image")
+                v.on_click(.OpenImageViewer {
+                    mxc_url: ev.media_url.clone()
+                    file_json: ev.media_file_json.clone()
+                    caption: ev.body.clone()
+                    orig_w: ev.media_w
+                    orig_h: ev.media_h
+                })
                 if !ev.body.is_empty() {
                     v.text("media_cap", ev.body, muted_st)
                 }
@@ -925,11 +942,74 @@ fn draw_message_body_content(
     }
 }
 
+fn draw_read_receipt_avatars(
+    room: matrix_core.RoomState,
+    ev: matrix_core.TimelineEvent,
+    group_idx: u64,
+    is_head: bool,
+    self_id: str,
+    media_images: Map<str, MediaImageRef>,
+    muted_st: ui.StyleId,
+    p: BloodPalette,
+    mut v: ui.View<Msg>,
+) {
+    let .Some(readers) = room.read_receipts.get_view(ev.event_id) else { return }
+    let others: Vec<str> = []
+    for uid in readers {
+        if uid != self_id {
+            others.push(uid.clone())
+        }
+    }
+    if others.is_empty() {
+        return
+    }
+    let names: Vec<str> = []
+    for uid in others {
+        names.push(matrix_core.sender_display_name(room, uid))
+    }
+    let seen_label = "Seen by ${std.text.join(names, ", ")}"
+    let msg_id = ui.key("chat_root").child("main_pane").child("timeline").child("grp_$group_idx").child("msg_${ev.event_id}")
+    let rcpt_id = if is_head {
+        msg_id.child("mcol").child("receipts_row").child("rcpt_cluster")
+    } else {
+        msg_id.child("mcol").child("cont_row").child("body_wrap").child("receipts_row").child("rcpt_cluster")
+    }
+    let hovered = v.hover_within(rcpt_id)
+
+    v.row("receipts_row", ui.Box { w: .Fill, align: .Center, gap: 6.0 }) { mut v =>
+        v.col("rcpt_sp", ui.Box { w: .Fill }) { mut _v => () }
+        if hovered {
+            blood_badge(mut v, "rcpt_tip", seen_label.clone(), p.surface_elevated, p.bone_text, p.border_accent)
+        }
+        v.row("rcpt_cluster", ui.Box { w: .Hug, align: .Center, gap: 3.0 }) { mut v =>
+            let max_show: u64 = 6
+            let limit = if others.len() < max_show { others.len() } else { max_show }
+            for i in 0..limit {
+                let uid = others[i].clone()
+                let dname = matrix_core.sender_display_name(room, uid)
+                let av_url = match room.member_avatars.get_view(uid) {
+                    .Some(a) => a.to_owned()
+                    .None => ""
+                }
+                draw_avatar(mut v, "rcpt_$uid", media_images, av_url, dname, uid, 16.0, p)
+            }
+            if others.len() > max_show {
+                v.text("rcpt_more", "+${others.len() - max_show}", muted_st)
+            }
+        }
+        v.describe(0u8, seen_label)
+        v.on_click(.PollWorker)
+    }
+}
+
 fn draw_message_extras(
     room: matrix_core.RoomState,
     ev: matrix_core.TimelineEvent,
+    group_idx: u64,
+    is_head: bool,
     self_id: str,
     emoji_images: Map<str, ui.ImageId>,
+    media_images: Map<str, MediaImageRef>,
     prefs: UserPrefs,
     muted_st: ui.StyleId,
     p: BloodPalette,
@@ -962,14 +1042,7 @@ fn draw_message_extras(
     }
 
     if prefs.show_read_receipts {
-        match room.read_receipts.get_view(ev.event_id) {
-            .Some(readers) => {
-                if !readers.is_empty() {
-                    v.text("receipts", "Seen by ${readers.len()}", muted_st)
-                }
-            }
-            .None => ()
-        }
+        draw_read_receipt_avatars(room, ev, group_idx, is_head, self_id, media_images, muted_st, p, mut v)
     }
 }
 
@@ -1091,7 +1164,7 @@ fn draw_message_line(
                 }
 
                 draw_message_body_content(room, ev, self_id, emoji_images, media_images, loading_media_urls, body_st, muted_st, p, mut v)
-                draw_message_extras(room, ev, self_id, emoji_images, prefs, muted_st, p, mut v)
+                draw_message_extras(room, ev, group_idx, true, self_id, emoji_images, media_images, prefs, muted_st, p, mut v)
             } else {
                 v.row("cont_row", ui.Box { w: .Fill, align: .Start, gap: 6.0 }) { mut v =>
                     v.col("body_wrap", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
@@ -1099,7 +1172,7 @@ fn draw_message_line(
                         if ev.edited {
                             v.text("edited", "(edited)", muted_st)
                         }
-                        draw_message_extras(room, ev, self_id, emoji_images, prefs, muted_st, p, mut v)
+                        draw_message_extras(room, ev, group_idx, false, self_id, emoji_images, media_images, prefs, muted_st, p, mut v)
                     }
                     if row_hovered && !ev.redacted && !ev.encrypted {
                         draw_hover_actions(mut v, ev, self_id, ui_icons, p)
@@ -1575,16 +1648,85 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_lightbox(s: AppState, lb: ImageLightbox, mut v: ui.View<Msg>) {
+    let p = blood_palette()
+    let bg_st = v.style(ui.Style { bg: .Some(p.void_bg), pad: ui.Insets.all(14.0) })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 15.0 }
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let subtle_st = blood_subtle_btn_style(mut v, p)
+    let danger_st = blood_danger_btn_style(mut v, p)
+    let pct: i64 = (lb.zoom * 100.0 + 0.5).to_i64()
+
+    v.col("lightbox_root", ui.Box { w: .Fill, h: .Fill, gap: 10.0, style: bg_st }) { mut v =>
+        v.on_key(.Escape, ui.Mods {}, .CloseImageViewer)
+        v.row("lb_hdr", ui.Box { w: .Fill, align: .Center, gap: 8.0 }) { mut v =>
+            let title = if !lb.caption.is_empty() { lb.caption.clone() } else { "Image" }
+            v.text("lb_title", title, title_st)
+            if lb.orig_w > 0u32 && lb.orig_h > 0u32 {
+                blood_badge(mut v, "lb_dims", "${lb.orig_w} × ${lb.orig_h}", p.chip_bg, p.ash_muted, p.border_accent)
+            }
+            if lb.loading_full {
+                v.text("lb_loading", "Loading full res...", muted_st)
+            }
+            v.col("lb_sp", ui.Box { w: .Fill }) { mut _v => () }
+            v.button_styled("lb_zoom_out", "-", subtle_st, .LightboxZoom(-0.25))
+            v.button_styled("lb_zoom_reset", "$pct%", subtle_st, .LightboxResetZoom)
+            v.button_styled("lb_zoom_in", "+", subtle_st, .LightboxZoom(0.25))
+            v.button_styled("lb_close_btn", "Close", danger_st, .CloseImageViewer)
+        }
+        blood_divider(mut v, "lb_div", p.crimson, 2.0)
+
+        let vp = v.vp()
+        let stage_w: f32 = if vp.w > 120.0 { vp.w - 56.0 } else { 800.0 }
+        let stage_h: f32 = if vp.h > 160.0 { vp.h - 104.0 } else { 520.0 }
+        let shown: Option<MediaImageRef> = match lb.full_image {
+            .Some(mi) => .Some(mi)
+            .None => match s.media_images.get_view(lb.mxc_url) {
+                .Some(mi) => .Some(mi.to_owned())
+                .None => .None
+            }
+        }
+        v.scroll("lb_scroll", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            match shown {
+                .Some(mi) => {
+                    let iw = if mi.width > 0.0 { mi.width } else { 1.0 }
+                    let ih = if mi.height > 0.0 { mi.height } else { 1.0 }
+                    let sx = stage_w / iw
+                    let sy = stage_h / ih
+                    let fit = if sx < sy { sx } else { sy }
+                    let draw_w = iw * fit * lb.zoom
+                    let draw_h = ih * fit * lb.zoom
+                    v.image("lb_img", ui.Size { w: draw_w, h: draw_h }, mi.image)
+                }
+                .None => {
+                    v.text("lb_wait", "Loading full-resolution image...", muted_st)
+                }
+            }
+        }
+    }
+}
+
 pub fn draw(s: AppState, mut v: ui.View<Msg>) {
     match s.screen {
         .Login => draw_login(s, mut v)
         .Chat => {
-            v.row("chat_root", ui.Box { h: .Fill }) { mut v =>
-                draw_sidebar(s, mut v)
-                if s.show_settings {
-                    draw_settings(s, mut v)
-                } else {
-                    draw_main_pane(s, mut v)
+            match s.lightbox {
+                .Some(lb) => draw_lightbox(s, lb, mut v)
+                .None => {
+                    v.row("chat_root", ui.Box { h: .Fill }) { mut v =>
+                        draw_sidebar(s, mut v)
+                        if s.show_settings {
+                            draw_settings(s, mut v)
+                        } else {
+                            draw_main_pane(s, mut v)
+                        }
+                    }
                 }
             }
         }

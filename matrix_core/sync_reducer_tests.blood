@@ -824,3 +824,49 @@ test "sync extracts media_url and media_file_json for m.file events" {
     assert ev.media_url == "mxc://example.org/pdf1"
     assert ev.body == "notes.pdf"
 }
+
+test "read receipt moves user from older event to newer event when they catch up" {
+    let s1 = r#"{
+      "next_batch": "r1",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "timeline": {
+              "events": [
+                {"event_id": "$m1", "type": "m.room.message", "sender": "@bob:example.org", "origin_server_ts": 100, "content": {"msgtype": "m.text", "body": "one"}},
+                {"event_id": "$m2", "type": "m.room.message", "sender": "@bob:example.org", "origin_server_ts": 200, "content": {"msgtype": "m.text", "body": "two"}}
+              ]
+            },
+            "ephemeral": {
+              "events": [
+                {"type": "m.receipt", "content": {"$m1": {"m.read": {"@carol:example.org": {"ts": 150}}}}}
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let s2 = r#"{
+      "next_batch": "r2",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "ephemeral": {
+              "events": [
+                {"type": "m.receipt", "content": {"$m2": {"m.read": {"@carol:example.org": {"ts": 250}}}}}
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, s1)?
+    assert st.rooms.get("!r:example.org")?.read_receipts.get_view(r"$m1").is_some()
+    apply_sync_json(mut st, s2)?
+    let room = st.rooms.get("!r:example.org")?
+    assert room.read_receipts.get_view(r"$m1").is_none()
+    let r2 = room.read_receipts.get(r"$m2")?
+    assert r2.len() == 1
+    assert r2[0] == "@carol:example.org"
+}

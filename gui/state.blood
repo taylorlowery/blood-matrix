@@ -157,6 +157,17 @@ pub struct MediaImageRef {
     pub image: ui.ImageId
 }
 
+pub struct ImageLightbox {
+    pub mxc_url: str
+    pub file_json: str
+    pub caption: str
+    pub loading_full: bool = false
+    pub full_image: Option<MediaImageRef> = .None
+    pub orig_w: u32 = 0u32
+    pub orig_h: u32 = 0u32
+    pub zoom: f32 = 1.0
+}
+
 pub struct PendingAttachment {
     pub id: u64 = 0
     pub filename: str
@@ -303,6 +314,13 @@ pub enum Msg {
     MediaDecoded(str, u32, u32, Vec<u8>)
     MediaUploaded(str, f32, f32, ui.ImageId)
     MediaFailed(str)
+    OpenImageViewer { mxc_url: str, file_json: str, caption: str, orig_w: u32, orig_h: u32 }
+    CloseImageViewer
+    LightboxZoom(f32)
+    LightboxResetZoom
+    FullImageDecoded(str, u32, u32, u32, u32, Vec<u8>)
+    FullImageUploaded(str, f32, f32, u32, u32, ui.ImageId)
+    FullImageFailed(str)
     HistoryLoaded(str, str)
     HistoryFailed(str, str)
     LoadOlderMessages
@@ -338,7 +356,8 @@ pub enum Action {
     ConfirmVerification { session: matrix_core.Session, flow_id: str }
     CancelVerification { session: matrix_core.Session, flow_id: str }
     DecryptEvents { events: Vec<EncryptedEventRef> }
-    FetchMedia { session: matrix_core.Session, mxc_url: str, file_json: str, max_w: u32, max_h: u32 }
+    FetchMedia { session: matrix_core.Session, mxc_url: str, file_json: str, max_w: u32, max_h: u32, is_avatar: bool }
+    FetchFullImage { session: matrix_core.Session, mxc_url: str, file_json: str, max_w: u32, max_h: u32 }
     FetchProfile { session: matrix_core.Session }
     SaveDisplayName { session: matrix_core.Session, displayname: str }
     FetchDevices { session: matrix_core.Session }
@@ -409,6 +428,8 @@ pub struct AppState {
     pub emoji_images: Map<str, ui.ImageId> = Map.new()
     pub ui_icons: Map<str, ui.ImageId> = Map.new()
     pub media_images: Map<str, MediaImageRef> = Map.new()
+    pub lightbox: Option<ImageLightbox> = .None
+    pub pending_release_images: Vec<ui.ImageId> = []
     pub loading_media_urls: Set<str> = Set.new()
     pub failed_media_urls: Set<str> = Set.new()
     pub timeline_follow_bottom: bool = true
@@ -587,6 +608,7 @@ fn maybe_queue_media_url(
     file_json: str,
     max_w: u32,
     max_h: u32,
+    is_avatar: bool,
     mut actions: Vec<Action>,
 ) {
     let .Some(sess) = s.session else { return }
@@ -603,6 +625,7 @@ fn maybe_queue_media_url(
         file_json: file_json.clone()
         max_w
         max_h
+        is_avatar
     })
 }
 
@@ -617,7 +640,7 @@ fn maybe_queue_media_for_selected(mut s: AppState, mut actions: Vec<Action>) {
     }
     for pair in to_fetch {
         let (url, fjson) = pair
-        maybe_queue_media_url(mut s, url.clone(), fjson.clone(), 460u32, 340u32, mut actions)
+        maybe_queue_media_url(mut s, url.clone(), fjson.clone(), 460u32, 340u32, false, mut actions)
     }
 }
 
@@ -650,14 +673,46 @@ fn maybe_queue_avatars(mut s: AppState, mut actions: Vec<Action>) {
                         .None => ()
                     }
                 }
+                for rk in room.read_receipts.keys_view() {
+                    match room.read_receipts.get_view(rk) {
+                        .Some(readers) => {
+                            for uid in readers {
+                                match room.member_avatars.get_view(uid) {
+                                    .Some(av) => {
+                                        if !av.is_empty() {
+                                            urls.push(av.to_owned())
+                                        }
+                                    }
+                                    .None => ()
+                                }
+                            }
+                        }
+                        .None => ()
+                    }
+                }
             }
             .None => ()
         }
         .None => ()
     }
     for u in urls {
-        maybe_queue_media_url(mut s, u.clone(), "", 64u32, 64u32, mut actions)
+        maybe_queue_media_url(mut s, u.clone(), "", 64u32, 64u32, true, mut actions)
     }
+}
+
+fn clear_lightbox(mut s: AppState) {
+    match s.lightbox {
+        .Some(lb) => match lb.full_image {
+            .Some(mi) => {
+                if mi.image != ui.ImageId.none() {
+                    s.pending_release_images.push(mi.image)
+                }
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    s.lightbox = .None
 }
 
 fn maybe_queue_history(mut s: AppState, room_id: str, force: bool, mut actions: Vec<Action>) {
@@ -1229,6 +1284,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.compose_mode = .Normal
             s.pending_attachments = []
             s.sending_attachments = false
+            clear_lightbox(mut s)
             s.emoji_picker_event_id = .None
             s.emoji_picker_query = ""
             s.emoji_picker_category = .All
@@ -1358,6 +1414,99 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             let _ = s.loading_media_urls.remove(mxc_url)
             let _ = s.failed_media_urls.insert(mxc_url)
         }
+        .OpenImageViewer { mxc_url, file_json, caption, orig_w, orig_h } => {
+            clear_lightbox(mut s)
+            s.lightbox = .Some(ImageLightbox {
+                mxc_url: mxc_url.clone()
+                file_json: file_json.clone()
+                caption
+                loading_full: true
+                full_image: .None
+                orig_w
+                orig_h
+                zoom: 1.0
+            })
+            if !mxc_url.is_empty() {
+                match s.session {
+                    .Some(sess) => actions.push(Action.FetchFullImage {
+                        session: sess.clone()
+                        mxc_url
+                        file_json
+                        max_w: 2048u32
+                        max_h: 2048u32
+                    })
+                    .None => ()
+                }
+            }
+        }
+        .CloseImageViewer => {
+            clear_lightbox(mut s)
+        }
+        .LightboxZoom(delta) => {
+            match s.lightbox {
+                .Some(lb) => {
+                    let next = lb.clone()
+                    let z = next.zoom + delta
+                    next.zoom = if z < 0.5 { 0.5 } else if z > 3.0 { 3.0 } else { z }
+                    s.lightbox = .Some(move next)
+                }
+                .None => ()
+            }
+        }
+        .LightboxResetZoom => {
+            match s.lightbox {
+                .Some(lb) => {
+                    let next = lb.clone()
+                    next.zoom = 1.0
+                    s.lightbox = .Some(move next)
+                }
+                .None => ()
+            }
+        }
+        .FullImageDecoded(_, _, _, _, _, _) => ()
+        .FullImageUploaded(url, w, h, ow, oh, img) => {
+            let matched = match s.lightbox {
+                .Some(lb) => lb.mxc_url == url
+                .None => false
+            }
+            if matched {
+                match s.lightbox {
+                    .Some(lb) => {
+                        let next = lb.clone()
+                        match next.full_image {
+                            .Some(old) => {
+                                if old.image != ui.ImageId.none() {
+                                    s.pending_release_images.push(old.image)
+                                }
+                            }
+                            .None => ()
+                        }
+                        next.full_image = .Some(MediaImageRef { width: w, height: h, image: img })
+                        next.loading_full = false
+                        if ow > 0u32 && oh > 0u32 {
+                            next.orig_w = ow
+                            next.orig_h = oh
+                        }
+                        s.lightbox = .Some(move next)
+                    }
+                    .None => ()
+                }
+            } else if img != ui.ImageId.none() {
+                s.pending_release_images.push(img)
+            }
+        }
+        .FullImageFailed(url) => {
+            match s.lightbox {
+                .Some(lb) => {
+                    if lb.mxc_url == url {
+                        let next = lb.clone()
+                        next.loading_full = false
+                        s.lightbox = .Some(move next)
+                    }
+                }
+                .None => ()
+            }
+        }
         .HistoryLoaded(room_id, raw_json) => {
             let _ = s.loading_history_rooms.remove(room_id)
             let was_initial_history = match s.client.rooms.get_view(room_id) {
@@ -1407,6 +1556,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.compose_mode = .Normal
             s.pending_attachments = []
             s.sending_attachments = false
+            clear_lightbox(mut s)
             s.emoji_picker_event_id = .None
             s.emoji_picker_query = ""
             s.emoji_picker_category = .All

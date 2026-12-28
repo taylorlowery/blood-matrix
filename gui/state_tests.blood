@@ -989,3 +989,91 @@ test "ToggleTimelineStyle persists and build_message_groups groups sequential sa
     assert groups[3].events.len() == 1
     assert groups[4].events.len() == 1
 }
+
+test "image lightbox open, zoom clamp, reset, full upload, close, and read receipt avatar queueing" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+
+    let acts_open = reduce(mut s, .OpenImageViewer {
+        mxc_url: "mxc://example.org/meme1"
+        file_json: ""
+        caption: "meme.png"
+        orig_w: 1600u32
+        orig_h: 1200u32
+    })
+    assert s.lightbox.is_some()
+    let saw_fetch = false
+    for a in acts_open {
+        match a {
+            .FetchFullImage { mxc_url, max_w, max_h, .. } => {
+                assert mxc_url == "mxc://example.org/meme1"
+                assert max_w == 2048u32
+                assert max_h == 2048u32
+                saw_fetch = true
+            }
+            _ => ()
+        }
+    }
+    assert saw_fetch
+
+    let _ = reduce(mut s, .FullImageUploaded("mxc://example.org/meme1", 1600.0, 1200.0, 1600u32, 1200u32, ui.ImageId.none()))
+    match s.lightbox {
+        .Some(lb) => {
+            assert !lb.loading_full
+            assert lb.full_image.is_some()
+        }
+        .None => assert false
+    }
+
+    // Zoom clamps to [0.5, 3.0] and reset returns 1.0
+    let _ = reduce(mut s, .LightboxZoom(5.0))
+    match s.lightbox { .Some(lb) => assert lb.zoom == 3.0, .None => assert false }
+    let _ = reduce(mut s, .LightboxZoom(-10.0))
+    match s.lightbox { .Some(lb) => assert lb.zoom == 0.5, .None => assert false }
+    let _ = reduce(mut s, .LightboxResetZoom)
+    match s.lightbox { .Some(lb) => assert lb.zoom == 1.0, .None => assert false }
+
+    let _ = reduce(mut s, .CloseImageViewer)
+    assert s.lightbox.is_none()
+
+    // Reader in read_receipts who never sent a message still has circular avatar fetched
+    let rcpt_sync = r#"{
+      "next_batch": "s5",
+      "rooms": {
+        "join": {
+          "!rr:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.name", "content": {"name": "Receipts"}},
+                {"type": "m.room.member", "state_key": "@lurker:example.org", "content": {"membership": "join", "displayname": "Lurker", "avatar_url": "mxc://example.org/lurker_av"}}
+              ]
+            },
+            "timeline": {
+              "events": [
+                {"event_id": "$m1", "type": "m.room.message", "sender": "@alice:example.org", "origin_server_ts": 100, "content": {"msgtype": "m.text", "body": "hello"}}
+              ]
+            },
+            "ephemeral": {
+              "events": [
+                {"type": "m.receipt", "content": {"$m1": {"m.read": {"@lurker:example.org": {"ts": 120}}}}}
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let a_rr = reduce(mut s, .SyncApplied(rcpt_sync))
+    let saw_lurker_av = false
+    for a in a_rr {
+        match a {
+            .FetchMedia { mxc_url, is_avatar, .. } => {
+                if mxc_url == "mxc://example.org/lurker_av" {
+                    assert is_avatar
+                    saw_lurker_av = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert saw_lurker_av
+}

@@ -539,7 +539,7 @@ fn execute_action(
             }
             .None
         }
-        .FetchMedia { session, mxc_url, file_json, max_w, max_h } => {
+        .FetchMedia { session, mxc_url, file_json, max_w, max_h, is_avatar } => {
             let url = mxc_url.clone()
             let raw = match matrix_core.live_download_media(session, url) {
                 .Ok(b) => b
@@ -553,9 +553,33 @@ fn execute_action(
             } else {
                 raw
             }
-            match matrix_crypto.decode_image_rgba(plain.view_of(), max_w, max_h) {
+            let dec_res = if is_avatar {
+                matrix_crypto.decode_avatar_circle_rgba(plain.view_of(), max_w)
+            } else {
+                matrix_crypto.decode_image_rgba(plain.view_of(), max_w, max_h)
+            }
+            match dec_res {
                 .Ok(dec) => .Some(Msg.MediaDecoded(url, dec.width, dec.height, move dec.rgba))
                 .Err(_) => .Some(Msg.MediaFailed(url))
+            }
+        }
+        .FetchFullImage { session, mxc_url, file_json, max_w, max_h } => {
+            let url = mxc_url.clone()
+            let raw = match matrix_core.live_download_media(session, url) {
+                .Ok(b) => b
+                .Err(_) => return .Some(Msg.FullImageFailed(url))
+            }
+            let plain = if !file_json.is_empty() {
+                match matrix_crypto.decrypt_attachment(raw.view_of(), file_json) {
+                    .Ok(p) => p
+                    .Err(_) => return .Some(Msg.FullImageFailed(url))
+                }
+            } else {
+                raw
+            }
+            match matrix_crypto.decode_image_rgba(plain.view_of(), max_w, max_h) {
+                .Ok(dec) => .Some(Msg.FullImageDecoded(url, dec.width, dec.height, dec.orig_width, dec.orig_height, move dec.rgba))
+                .Err(_) => .Some(Msg.FullImageFailed(url))
             }
         }
         .FetchProfile { session } => {
@@ -782,6 +806,7 @@ fn dispatch_actions(
         match act {
             .Sync { .. } => { let _ = sync_sink.try_send(act.clone()) }
             .FetchMedia { .. } => { let _ = media_sink.try_send(act.clone()) }
+            .FetchFullImage { .. } => { let _ = media_sink.try_send(act.clone()) }
             .PickFile => { let _ = media_sink.try_send(act.clone()) }
             .SendAttachment { .. } => { let _ = media_sink.try_send(act.clone()) }
             _ => { let _ = act_sink.try_send(act.clone()) }
@@ -1132,6 +1157,22 @@ pub fn main() -> u8 {
                                             Msg.MediaFailed(url)
                                         }
                                     }
+                                    .FullImageDecoded(url, w, h, ow, oh, rgba) => {
+                                        let still_open = match start_state.lightbox {
+                                            .Some(lb) => lb.mxc_url == url
+                                            .None => false
+                                        }
+                                        if still_open {
+                                            let img = sh.upload_image(rgba.view_of(), w.to_u64(), h.to_u64())
+                                            if img != ui.ImageId.none() {
+                                                Msg.FullImageUploaded(url, w.to_f32(), h.to_f32(), ow, oh, img)
+                                            } else {
+                                                Msg.FullImageFailed(url)
+                                            }
+                                        } else {
+                                            Msg.FullImageFailed(url)
+                                        }
+                                    }
                                     .AttachmentStagedRaw { filename, mime_type, is_image, bytes, orig_w, orig_h, thumb_w, thumb_h, thumb_rgba } => {
                                         let preview: Option<MediaImageRef> = if thumb_w > 0u32 && thumb_h > 0u32 && !thumb_rgba.is_empty() {
                                             let img = sh.upload_image(thumb_rgba.view_of(), thumb_w.to_u64(), thumb_h.to_u64())
@@ -1159,6 +1200,12 @@ pub fn main() -> u8 {
                                 let _ = dispatch_actions(more, act_sink, sync_sink, media_sink)
                             }
                             .Err(_) => break
+                        }
+                    }
+                    if !start_state.pending_release_images.is_empty() {
+                        let to_free = std.mem.take(mut start_state.pending_release_images)
+                        for old_img in to_free {
+                            sh.release_image(old_img)
                         }
                     }
                     if ensure_room_reaction_emojis(mut sh, mut start_state, mut tried_emojis) {

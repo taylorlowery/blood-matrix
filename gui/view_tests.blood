@@ -599,3 +599,72 @@ test "encrypted key icon, date dividers, and Jump to Latest button render and wo
     let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
     assert w2.rect_of(ui.key("chat_root").child("main_pane").child("timeline").child("grp_0")).is_some()
 }
+
+test "mini circular read receipts exclude self, and clicking inline image opens/zooms/closes lightbox" {
+    let img_sync = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!pic:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.name", "content": {"name": "Memes"}},
+                {"type": "m.room.member", "state_key": "@bob:example.org", "content": {"membership": "join", "displayname": "Bob"}}
+              ]
+            },
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$img1",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 100,
+                  "content": {"msgtype": "m.image", "body": "frog.png", "url": "mxc://example.org/frog1", "info": {"w": 800, "h": 600}}
+                }
+              ]
+            },
+            "ephemeral": {
+              "events": [
+                {"type": "m.receipt", "content": {"$img1": {"m.read": {"@alice:example.org": {"ts": 110}, "@bob:example.org": {"ts": 111}}}}}
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(img_sync))
+    s.media_images.insert("mxc://example.org/frog1", MediaImageRef { width: 400.0, height: 300.0, image: ui.ImageId.none() })
+
+    let sh = ui.FakeShell {}
+    let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    // Mini read receipt avatar shows Bob and excludes Alice (self)
+    let mcol = ui.key("chat_root").child("main_pane").child("timeline").child("grp_0").child(r"msg_$img1").child("mcol")
+    let cluster = mcol.child("receipts_row").child("rcpt_cluster")
+    assert w0.rect_of(cluster.child("rcpt_@bob:example.org")).is_some()
+    assert w0.rect_of(cluster.child("rcpt_@alice:example.org")).is_none()
+
+    // Clicking the inline image opens the full-res lightbox
+    let open_img = mcol.child("media_open_btn")
+    w0.input_with(mut s, .Activate { id: open_img }, draw, noop_on)
+    assert s.lightbox.is_some()
+
+    // Zoom in, reset, and close lightbox
+    let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let lb_hdr = ui.key("lightbox_root").child("lb_hdr")
+    w1.input_with(mut s, .Activate { id: lb_hdr.child("lb_zoom_in") }, draw, noop_on)
+    match s.lightbox { .Some(lb) => assert lb.zoom == 1.25, .None => assert false }
+    w1.input_with(mut s, .Activate { id: lb_hdr.child("lb_zoom_reset") }, draw, noop_on)
+    match s.lightbox { .Some(lb) => assert lb.zoom == 1.0, .None => assert false }
+    w1.input_with(mut s, .Activate { id: lb_hdr.child("lb_close_btn") }, draw, noop_on)
+    assert s.lightbox.is_none()
+}

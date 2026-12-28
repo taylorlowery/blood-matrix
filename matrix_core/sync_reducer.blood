@@ -564,8 +564,33 @@ fn apply_ephemeral_events(mut room: RoomState, room_cur: std.json.Cursor) {
                     let ufld = uc.next_field() ?? .None
                     let .Some(uf) = ufld else { break }
                     let uid = uf.key_str() ?? ""
-                    if !uid.is_empty() && !readers.contains(uid) {
-                        readers.push(uid)
+                    if !uid.is_empty() {
+                        // Move user's receipt to this latest event by removing them from any prior events.
+                        let old_keys: Vec<str> = []
+                        for rk in room.read_receipts.keys_view() {
+                            if rk != ev_id {
+                                old_keys.push(rk.clone())
+                            }
+                        }
+                        for rk in old_keys {
+                            let prev_list = room.read_receipts.remove(rk) ?? []
+                            if prev_list.contains(uid) {
+                                let kept: Vec<str> = []
+                                for puid in prev_list {
+                                    if puid != uid {
+                                        kept.push(puid.clone())
+                                    }
+                                }
+                                if !kept.is_empty() {
+                                    room.read_receipts.insert(rk.clone(), move kept)
+                                }
+                            } else if !prev_list.is_empty() {
+                                room.read_receipts.insert(rk.clone(), move prev_list)
+                            }
+                        }
+                        if !readers.contains(uid) {
+                            readers.push(uid)
+                        }
                     }
                 }
                 room.read_receipts.insert(ev_id, move readers)

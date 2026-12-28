@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <setjmp.h>
 #include <time.h>
+#include <math.h>
 
 #include <jpeglib.h>
 #include <png.h>
@@ -311,4 +312,111 @@ int64_t bm_crypto_format_local_date(int64_t ts_ms, uint8_t *out, size_t out_cap)
     }
     memcpy(out, buf, len);
     return (int64_t)len;
+}
+
+int64_t bm_crypto_decode_avatar_circle_rgba(
+    const uint8_t *data,
+    size_t len,
+    uint32_t target_size,
+    uint8_t *out_rgba,
+    size_t out_cap
+) {
+    if (!data || len < 12 || target_size == 0 || target_size > 256) {
+        return -1;
+    }
+    size_t need = (size_t)target_size * (size_t)target_size * 4;
+    if (!out_rgba || out_cap < need) {
+        return -1;
+    }
+
+    uint32_t src_w = 0, src_h = 0;
+    int is_webp_alloc = 0;
+    uint8_t *src = NULL;
+
+    if (data[0] == 0x89 && data[1] == 0x50 && data[2] == 0x4E && data[3] == 0x47 &&
+        data[4] == 0x0D && data[5] == 0x0A && data[6] == 0x1A && data[7] == 0x0A) {
+        src = decode_png_rgba(data, len, &src_w, &src_h);
+    } else if (data[0] == 0xFF && data[1] == 0xD8 && data[2] == 0xFF) {
+        src = decode_jpeg_rgba(data, len, &src_w, &src_h);
+    } else if (memcmp(data, "RIFF", 4) == 0 && memcmp(data + 8, "WEBP", 4) == 0) {
+        src = decode_webp_rgba(data, len, &src_w, &src_h, &is_webp_alloc);
+    } else {
+        return -1;
+    }
+
+    if (!src || src_w == 0 || src_h == 0) {
+        if (src) {
+            if (is_webp_alloc) WebPFree(src); else free(src);
+        }
+        return -1;
+    }
+
+    uint32_t side = (src_w < src_h) ? src_w : src_h;
+    uint32_t crop_x = (src_w - side) / 2;
+    uint32_t crop_y = (src_h - side) / 2;
+
+    float center = (float)target_size * 0.5f;
+    float radius = center - 0.5f;
+    float aa = 1.2f;
+
+    for (uint32_t dy = 0; dy < target_size; dy++) {
+        uint32_t iy0 = crop_y + (uint32_t)(((double)dy * (double)side) / (double)target_size);
+        uint32_t iy1 = crop_y + (uint32_t)(((double)(dy + 1) * (double)side) / (double)target_size);
+        if (iy1 <= iy0) iy1 = iy0 + 1;
+        if (iy1 > src_h) iy1 = src_h;
+
+        for (uint32_t dx = 0; dx < target_size; dx++) {
+            float fx = (float)dx + 0.5f - center;
+            float fy = (float)dy + 0.5f - center;
+            float dist = sqrtf(fx * fx + fy * fy);
+            float mask = (radius + aa * 0.5f - dist) / aa;
+            if (mask <= 0.0f) {
+                size_t di = ((size_t)dy * (size_t)target_size + (size_t)dx) * 4;
+                out_rgba[di + 0] = 0;
+                out_rgba[di + 1] = 0;
+                out_rgba[di + 2] = 0;
+                out_rgba[di + 3] = 0;
+                continue;
+            }
+            if (mask > 1.0f) mask = 1.0f;
+
+            uint32_t ix0 = crop_x + (uint32_t)(((double)dx * (double)side) / (double)target_size);
+            uint32_t ix1 = crop_x + (uint32_t)(((double)(dx + 1) * (double)side) / (double)target_size);
+            if (ix1 <= ix0) ix1 = ix0 + 1;
+            if (ix1 > src_w) ix1 = src_w;
+
+            double sum_pr = 0.0, sum_pg = 0.0, sum_pb = 0.0, sum_a = 0.0, cnt = 0.0;
+            for (uint32_t y = iy0; y < iy1; y++) {
+                const uint8_t *row = src + (size_t)y * (size_t)src_w * 4;
+                for (uint32_t x = ix0; x < ix1; x++) {
+                    double a = (double)row[x * 4 + 3];
+                    double af = a / 255.0;
+                    sum_pr += (double)row[x * 4 + 0] * af;
+                    sum_pg += (double)row[x * 4 + 1] * af;
+                    sum_pb += (double)row[x * 4 + 2] * af;
+                    sum_a += a;
+                    cnt += 1.0;
+                }
+            }
+            size_t di = ((size_t)dy * (size_t)target_size + (size_t)dx) * 4;
+            if (cnt > 0.0) {
+                double avg_a = sum_a / cnt;
+                if (avg_a > 0.5) {
+                    double af_sum = sum_a / 255.0;
+                    out_rgba[di + 0] = clamp_u8(sum_pr / af_sum);
+                    out_rgba[di + 1] = clamp_u8(sum_pg / af_sum);
+                    out_rgba[di + 2] = clamp_u8(sum_pb / af_sum);
+                    out_rgba[di + 3] = clamp_u8(avg_a * (double)mask);
+                } else {
+                    out_rgba[di + 0] = 0;
+                    out_rgba[di + 1] = 0;
+                    out_rgba[di + 2] = 0;
+                    out_rgba[di + 3] = 0;
+                }
+            }
+        }
+    }
+
+    if (is_webp_alloc) WebPFree(src); else free(src);
+    return (int64_t)need;
 }
