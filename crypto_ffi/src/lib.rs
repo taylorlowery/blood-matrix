@@ -1350,6 +1350,57 @@ fn decrypt_attachment_inner(ciphertext: &[u8], file_json: &str) -> Result<Vec<u8
     Ok(plain)
 }
 
+fn encrypt_attachment_inner(plaintext: &[u8]) -> Result<(Vec<u8>, String), String> {
+    use matrix_sdk_crypto::AttachmentEncryptor;
+    let mut reader = Cursor::new(plaintext);
+    let mut enc = AttachmentEncryptor::new(&mut reader);
+    let mut ct = Vec::new();
+    enc.read_to_end(&mut ct)
+        .map_err(|e| format!("attachment encrypt failed: {e}"))?;
+    let info = enc.finish();
+    let info_json = serde_json::to_string(&info)
+        .map_err(|e| format!("serialize MediaEncryptionInfo failed: {e}"))?;
+    Ok((ct, info_json))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_encrypt_attachment(
+    pt_ptr: *const u8,
+    pt_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    if pt_len > 0 && pt_ptr.is_null() {
+        return -1;
+    }
+    let pt = if pt_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(pt_ptr, pt_len)
+    };
+    let Ok((ct, info_json)) = encrypt_attachment_inner(pt) else {
+        return -1;
+    };
+    let info_bytes = info_json.as_bytes();
+    let Ok(info_len_u32) = u32::try_from(info_bytes.len()) else {
+        return -1;
+    };
+    let Some(total) = 4usize
+        .checked_add(info_bytes.len())
+        .and_then(|n| n.checked_add(ct.len()))
+    else {
+        return -1;
+    };
+    if out_ptr.is_null() || out_cap < total {
+        return total as i64;
+    }
+    let out = slice::from_raw_parts_mut(out_ptr, total);
+    out[0..4].copy_from_slice(&info_len_u32.to_le_bytes());
+    out[4..4 + info_bytes.len()].copy_from_slice(info_bytes);
+    out[4 + info_bytes.len()..total].copy_from_slice(&ct);
+    total as i64
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn bm_crypto_decrypt_attachment(
     ct_ptr: *const u8,
@@ -1955,6 +2006,33 @@ mod tests {
         info_val["url"] = serde_json::json!("mxc://example.org/abc123");
         let file_json = serde_json::to_string(&info_val).unwrap();
         let plain = decrypt_attachment_inner(&ct, &file_json).unwrap();
+        assert_eq!(plain, sample);
+    }
+
+    #[test]
+    fn bm_crypto_encrypt_attachment_and_decrypt_round_trip() {
+        let sample = b"blood-matrix-ffi-meme-bytes-12345";
+        let need = unsafe {
+            bm_crypto_encrypt_attachment(sample.as_ptr(), sample.len(), std::ptr::null_mut(), 0)
+        };
+        assert!(need > 4);
+        let mut packed = vec![0u8; need as usize];
+        let written = unsafe {
+            bm_crypto_encrypt_attachment(
+                sample.as_ptr(),
+                sample.len(),
+                packed.as_mut_ptr(),
+                packed.len(),
+            )
+        };
+        assert_eq!(written, need);
+        let info_len = u32::from_le_bytes([packed[0], packed[1], packed[2], packed[3]]) as usize;
+        let info_json = std::str::from_utf8(&packed[4..4 + info_len]).unwrap();
+        let ct = &packed[4 + info_len..];
+        let mut info_val: Value = serde_json::from_str(info_json).unwrap();
+        info_val["url"] = serde_json::json!("mxc://example.org/test");
+        let file_json = serde_json::to_string(&info_val).unwrap();
+        let plain = decrypt_attachment_inner(ct, &file_json).unwrap();
         assert_eq!(plain, sample);
     }
 }

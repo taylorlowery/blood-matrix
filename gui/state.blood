@@ -99,6 +99,81 @@ pub struct MediaImageRef {
     pub image: ui.ImageId
 }
 
+pub struct PendingAttachment {
+    pub id: u64 = 0
+    pub filename: str
+    pub mime_type: str
+    pub is_image: bool
+    pub bytes: Vec<u8>
+    pub orig_w: u32 = 0u32
+    pub orig_h: u32 = 0u32
+    pub preview: Option<MediaImageRef> = .None
+}
+
+pub fn format_byte_size(n: u64) -> str {
+    if n < 1024 {
+        "$n B"
+    } else if n < 1024 * 1024 {
+        "${n / 1024} KB"
+    } else {
+        let mb10 = (n * 10) / (1024 * 1024)
+        "${mb10 / 10}.${mb10 % 10} MB"
+    }
+}
+
+fn lower_ascii_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        out.push_byte(lower_ascii_byte(s.byte(i)))
+    }
+    out.to_str() ?? s.clone()
+}
+
+pub fn detect_mime_from_bytes_and_name(data: [u8], filename: str) -> (str, bool) {
+    if data.len() >= 8 &&
+        data[0] == 0x89u8 && data[1] == 0x50u8 && data[2] == 0x4Eu8 && data[3] == 0x47u8 &&
+        data[4] == 0x0Du8 && data[5] == 0x0Au8 && data[6] == 0x1Au8 && data[7] == 0x0Au8 {
+        return ("image/png", true)
+    }
+    if data.len() >= 3 && data[0] == 0xFFu8 && data[1] == 0xD8u8 && data[2] == 0xFFu8 {
+        return ("image/jpeg", true)
+    }
+    if data.len() >= 12 &&
+        data[0] == 'R' && data[1] == 'I' && data[2] == 'F' && data[3] == 'F' &&
+        data[8] == 'W' && data[9] == 'E' && data[10] == 'B' && data[11] == 'P' {
+        return ("image/webp", true)
+    }
+    if data.len() >= 6 &&
+        data[0] == 'G' && data[1] == 'I' && data[2] == 'F' && data[3] == '8' &&
+        (data[4] == '7' || data[4] == '9') && data[5] == 'a' {
+        return ("image/gif", true)
+    }
+    let lf = lower_ascii_str(filename)
+    if lf.ends_with(".png") {
+        ("image/png", true)
+    } else if lf.ends_with(".jpg") || lf.ends_with(".jpeg") {
+        ("image/jpeg", true)
+    } else if lf.ends_with(".webp") {
+        ("image/webp", true)
+    } else if lf.ends_with(".gif") {
+        ("image/gif", true)
+    } else if lf.ends_with(".pdf") {
+        ("application/pdf", false)
+    } else if lf.ends_with(".txt") {
+        ("text/plain", false)
+    } else if lf.ends_with(".json") {
+        ("application/json", false)
+    } else if lf.ends_with(".mp4") {
+        ("video/mp4", false)
+    } else if lf.ends_with(".mp3") {
+        ("audio/mpeg", false)
+    } else if lf.ends_with(".zip") {
+        ("application/zip", false)
+    } else {
+        ("application/octet-stream", false)
+    }
+}
+
 pub enum Msg {
     HomeserverChanged(str)
     UsernameChanged(str)
@@ -141,6 +216,22 @@ pub enum Msg {
     ToggleCompactMode
     RequestPaste(PasteTarget)
     ClipboardPasted(PasteTarget, str)
+    RequestAttachFile
+    AttachmentStagedRaw {
+        filename: str
+        mime_type: str
+        is_image: bool
+        bytes: Vec<u8>
+        orig_w: u32
+        orig_h: u32
+        thumb_w: u32
+        thumb_h: u32
+        thumb_rgba: Vec<u8>
+    }
+    AttachmentStaged(PendingAttachment)
+    RemoveAttachment(u64)
+    ClearAttachments
+    AttachmentSendFinished(Option<str>)
     SubmitLogin
     SavedSessionLoaded(Option<matrix_core.SavedSession>)
     LoginSucceeded(matrix_core.Session)
@@ -197,6 +288,21 @@ pub enum Action {
     Sync { session: matrix_core.Session, since: Option<str> }
     FetchHistory { session: matrix_core.Session, room_id: str, from_token: Option<str> }
     ReadClipboard { target: PasteTarget }
+    PickFile
+    SendAttachment {
+        session: matrix_core.Session
+        room_id: str
+        txn_id: str
+        filename: str
+        caption: str
+        mime_type: str
+        is_image: bool
+        bytes: Vec<u8>
+        orig_w: u32
+        orig_h: u32
+        reply_to: Option<str>
+        encrypted: bool
+    }
     SendText { session: matrix_core.Session, room_id: str, txn_id: str, body: str, reply_to: Option<str>, encrypted: bool }
     EditText { session: matrix_core.Session, room_id: str, txn_id: str, target_event_id: str, new_body: str, encrypted: bool }
     RedactEvent { session: matrix_core.Session, room_id: str, event_id: str, txn_id: str }
@@ -254,6 +360,9 @@ pub struct AppState {
     pub room_filter: str = ""
     pub composer: str = ""
     pub compose_mode: ComposeMode = .Normal
+    pub pending_attachments: Vec<PendingAttachment> = []
+    pub next_attach_id: u64 = 1
+    pub sending_attachments: bool = false
     pub emoji_picker_event_id: Option<str> = .None
     pub emoji_picker_query: str = ""
     pub emoji_picker_category: EmojiCategory = .All
@@ -914,6 +1023,36 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         .RequestPaste(target) => {
             actions.push(Action.ReadClipboard { target })
         }
+        .RequestAttachFile => {
+            actions.push(Action.PickFile)
+        }
+        .AttachmentStagedRaw { .. } => ()
+        .AttachmentStaged(att) => {
+            let item = att.clone()
+            item.id = s.next_attach_id
+            s.next_attach_id += 1
+            s.pending_attachments.push(move item)
+            s.status_error = .None
+        }
+        .RemoveAttachment(id) => {
+            let next: Vec<PendingAttachment> = []
+            for a in s.pending_attachments {
+                if a.id != id {
+                    next.push(a.clone())
+                }
+            }
+            s.pending_attachments = move next
+        }
+        .ClearAttachments => {
+            s.pending_attachments = []
+        }
+        .AttachmentSendFinished(err_opt) => {
+            s.sending_attachments = false
+            match err_opt {
+                .Some(e) => s.status_error = .Some(e)
+                .None => ()
+            }
+        }
         .ClipboardPasted(target, raw) => {
             let clean = sanitize_single_line_paste(raw)
             if !clean.is_empty() {
@@ -1020,6 +1159,8 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.selected_room = .None
             s.composer = ""
             s.compose_mode = .Normal
+            s.pending_attachments = []
+            s.sending_attachments = false
             s.emoji_picker_event_id = .None
             s.emoji_picker_query = ""
             s.emoji_picker_category = .All
@@ -1186,6 +1327,8 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         .SelectRoom(room_id) => {
             s.selected_room = .Some(room_id.clone())
             s.compose_mode = .Normal
+            s.pending_attachments = []
+            s.sending_attachments = false
             s.emoji_picker_event_id = .None
             s.emoji_picker_query = ""
             s.emoji_picker_category = .All
@@ -1261,41 +1404,102 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         }
         .SubmitComposer => {
             let text = s.composer.trim()
-            if !text.is_empty() {
+            if !text.is_empty() || !s.pending_attachments.is_empty() {
                 match s.session {
                     .Some(sess) => {
                         match s.selected_room {
                             .Some(rid) => {
-                                let txn = alloc_txn(mut s)
                                 let enc = is_room_encrypted(s, rid)
-                                match s.compose_mode {
-                                    .Normal => actions.push(Action.SendText {
-                                        session: sess.clone()
-                                        room_id: rid.clone()
-                                        txn_id: txn
-                                        body: text.clone()
-                                        reply_to: .None
-                                        encrypted: enc
-                                    })
-                                    .Reply { event_id } => actions.push(Action.SendText {
-                                        session: sess.clone()
-                                        room_id: rid.clone()
-                                        txn_id: txn
-                                        body: text.clone()
-                                        reply_to: .Some(event_id.clone())
-                                        encrypted: enc
-                                    })
-                                    .Edit { event_id } => actions.push(Action.EditText {
-                                        session: sess.clone()
-                                        room_id: rid.clone()
-                                        txn_id: txn
-                                        target_event_id: event_id.clone()
-                                        new_body: text.clone()
-                                        encrypted: enc
-                                    })
+                                if !s.pending_attachments.is_empty() {
+                                    let staged = std.mem.take(mut s.pending_attachments)
+                                    s.sending_attachments = true
+                                    let reply_to: Option<str> = match s.compose_mode {
+                                        .Reply { event_id } => .Some(event_id.clone())
+                                        _ => .None
+                                    }
+                                    if staged.len() == 1 {
+                                        let att = staged[0].clone()
+                                        let txn = alloc_txn(mut s)
+                                        let cap = if !text.is_empty() { text.clone() } else { att.filename.clone() }
+                                        actions.push(Action.SendAttachment {
+                                            session: sess.clone()
+                                            room_id: rid.clone()
+                                            txn_id: txn
+                                            filename: att.filename
+                                            caption: cap
+                                            mime_type: att.mime_type
+                                            is_image: att.is_image
+                                            bytes: move att.bytes
+                                            orig_w: att.orig_w
+                                            orig_h: att.orig_h
+                                            reply_to
+                                            encrypted: enc
+                                        })
+                                    } else {
+                                        for i in 0..staged.len() {
+                                            let att = staged[i].clone()
+                                            let txn = alloc_txn(mut s)
+                                            let rto: Option<str> = if i == 0 { reply_to.clone() } else { .None }
+                                            actions.push(Action.SendAttachment {
+                                                session: sess.clone()
+                                                room_id: rid.clone()
+                                                txn_id: txn
+                                                filename: att.filename.clone()
+                                                caption: att.filename
+                                                mime_type: att.mime_type
+                                                is_image: att.is_image
+                                                bytes: move att.bytes
+                                                orig_w: att.orig_w
+                                                orig_h: att.orig_h
+                                                reply_to: rto
+                                                encrypted: enc
+                                            })
+                                        }
+                                        if !text.is_empty() {
+                                            let txn = alloc_txn(mut s)
+                                            actions.push(Action.SendText {
+                                                session: sess.clone()
+                                                room_id: rid.clone()
+                                                txn_id: txn
+                                                body: text.clone()
+                                                reply_to: .None
+                                                encrypted: enc
+                                            })
+                                        }
+                                    }
+                                    s.composer = ""
+                                    s.compose_mode = .Normal
+                                } else {
+                                    let txn = alloc_txn(mut s)
+                                    match s.compose_mode {
+                                        .Normal => actions.push(Action.SendText {
+                                            session: sess.clone()
+                                            room_id: rid.clone()
+                                            txn_id: txn
+                                            body: text.clone()
+                                            reply_to: .None
+                                            encrypted: enc
+                                        })
+                                        .Reply { event_id } => actions.push(Action.SendText {
+                                            session: sess.clone()
+                                            room_id: rid.clone()
+                                            txn_id: txn
+                                            body: text.clone()
+                                            reply_to: .Some(event_id.clone())
+                                            encrypted: enc
+                                        })
+                                        .Edit { event_id } => actions.push(Action.EditText {
+                                            session: sess.clone()
+                                            room_id: rid.clone()
+                                            txn_id: txn
+                                            target_event_id: event_id.clone()
+                                            new_body: text.clone()
+                                            encrypted: enc
+                                        })
+                                    }
+                                    s.composer = ""
+                                    s.compose_mode = .Normal
                                 }
-                                s.composer = ""
-                                s.compose_mode = .Normal
                             }
                             .None => ()
                         }

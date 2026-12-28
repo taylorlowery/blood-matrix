@@ -755,3 +755,162 @@ test "emoji picker search, categories, custom emoji submit, and ToggleReact send
     let _ = reduce(mut s, .SelectRoom("!r:example.org"))
     assert s.emoji_picker_event_id.is_none()
 }
+
+test "detect_mime_from_bytes_and_name and format_byte_size handle common media and files" {
+    let png: Vec<u8> = [0x89u8, 0x50u8, 0x4Eu8, 0x47u8, 0x0Du8, 0x0Au8, 0x1Au8, 0x0Au8, 0u8]
+    let (m1, i1) = detect_mime_from_bytes_and_name(png.view_of(), "mystery")
+    assert m1 == "image/png"
+    assert i1
+
+    let jpg: Vec<u8> = [0xFFu8, 0xD8u8, 0xFFu8, 0xE0u8]
+    let (m2, i2) = detect_mime_from_bytes_and_name(jpg.view_of(), "x")
+    assert m2 == "image/jpeg"
+    assert i2
+
+    let webp: Vec<u8> = ['R', 'I', 'F', 'F', 0u8, 0u8, 0u8, 0u8, 'W', 'E', 'B', 'P']
+    let (m3, i3) = detect_mime_from_bytes_and_name(webp.view_of(), "x")
+    assert m3 == "image/webp"
+    assert i3
+
+    let pdf_b: Vec<u8> = ['%', 'P', 'D', 'F']
+    let (m4, i4) = detect_mime_from_bytes_and_name(pdf_b.view_of(), "report.PDF")
+    assert m4 == "application/pdf"
+    assert !i4
+
+    let unk: Vec<u8> = [1u8, 2u8, 3u8]
+    let (m5, i5) = detect_mime_from_bytes_and_name(unk.view_of(), "blob.bin")
+    assert m5 == "application/octet-stream"
+    assert !i5
+
+    assert format_byte_size(512) == "512 B"
+    assert format_byte_size(42 * 1024) == "42 KB"
+    assert format_byte_size(1536 * 1024) == "1.5 MB"
+}
+
+test "attachment staging, single/multi send, remove, clear, and room reset" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let _ = reduce(mut s, .SelectRoom("!gen:example.org"))
+
+    // RequestAttachFile emits PickFile
+    let ap = reduce(mut s, .RequestAttachFile)
+    assert ap.len() == 1
+    match ap[0] {
+        .PickFile => ()
+        _ => assert false
+    }
+
+    // Stage 1 image and submit with empty composer -> caption defaults to filename
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "meme.png"
+        mime_type: "image/png"
+        is_image: true
+        bytes: [1u8, 2u8, 3u8]
+        orig_w: 320u32
+        orig_h: 240u32
+        preview: .None
+    }))
+    assert s.pending_attachments.len() == 1
+    let a1 = reduce(mut s, .SubmitComposer)
+    assert s.pending_attachments.is_empty()
+    assert s.sending_attachments
+    assert a1.len() == 1
+    match a1[0] {
+        .SendAttachment { filename, caption, is_image, orig_w, orig_h, .. } => {
+            assert filename == "meme.png"
+            assert caption == "meme.png"
+            assert is_image
+            assert orig_w == 320u32
+            assert orig_h == 240u32
+        }
+        _ => assert false
+    }
+    let _ = reduce(mut s, .AttachmentSendFinished(.None))
+    assert !s.sending_attachments
+
+    // Stage 1 image + caption text -> caption equals composer text
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "pasted.png"
+        mime_type: "image/png"
+        is_image: true
+        bytes: [4u8, 5u8]
+        preview: .None
+    }))
+    let _ = reduce(mut s, .ComposerChanged("check this out"))
+    let a2 = reduce(mut s, .SubmitComposer)
+    assert a2.len() == 1
+    match a2[0] {
+        .SendAttachment { filename, caption, .. } => {
+            assert filename == "pasted.png"
+            assert caption == "check this out"
+        }
+        _ => assert false
+    }
+    let _ = reduce(mut s, .AttachmentSendFinished(.None))
+
+    // Stage 2 attachments + text -> 2 SendAttachment + 1 SendText
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "a.png"
+        mime_type: "image/png"
+        is_image: true
+        bytes: [1u8]
+        preview: .None
+    }))
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "b.pdf"
+        mime_type: "application/pdf"
+        is_image: false
+        bytes: [2u8]
+        preview: .None
+    }))
+    let _ = reduce(mut s, .ComposerChanged("both files"))
+    let a3 = reduce(mut s, .SubmitComposer)
+    assert a3.len() == 3
+    let att_cnt: u64 = 0
+    let txt_cnt: u64 = 0
+    for act in a3 {
+        match act {
+            .SendAttachment { .. } => att_cnt += 1
+            .SendText { body, .. } => {
+                assert body == "both files"
+                txt_cnt += 1
+            }
+            _ => ()
+        }
+    }
+    assert att_cnt == 2
+    assert txt_cnt == 1
+
+    // RemoveAttachment, ClearAttachments, and SelectRoom clear staged attachments
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "x.png"
+        mime_type: "image/png"
+        is_image: true
+        bytes: [1u8]
+        preview: .None
+    }))
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "y.png"
+        mime_type: "image/png"
+        is_image: true
+        bytes: [2u8]
+        preview: .None
+    }))
+    let first_id = s.pending_attachments[0].id
+    let _ = reduce(mut s, .RemoveAttachment(first_id))
+    assert s.pending_attachments.len() == 1
+    assert s.pending_attachments[0].filename == "y.png"
+    let _ = reduce(mut s, .ClearAttachments)
+    assert s.pending_attachments.is_empty()
+
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "z.png"
+        mime_type: "image/png"
+        is_image: true
+        bytes: [3u8]
+        preview: .None
+    }))
+    let _ = reduce(mut s, .SelectRoom("!dm:example.org"))
+    assert s.pending_attachments.is_empty()
+}

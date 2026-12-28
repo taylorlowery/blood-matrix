@@ -18,13 +18,21 @@ shareable extern service CryptoFfi {
     fn import_backup_with_stored_key(handle: u64, backup_version: [u8], room_keys_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_import_backup_with_stored_key"
     fn raster_emoji_utf8(utf8: [u8], target_size: u32, mut out: [u8]) -> i64 = "bm_crypto_raster_emoji_utf8"
     fn decrypt_attachment(ct: [u8], file_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_decrypt_attachment"
+    fn encrypt_attachment(pt: [u8], mut out: [u8]) -> i64 = "bm_crypto_encrypt_attachment"
     fn decode_image_rgba(data: [u8], max_w: u32, max_h: u32, mut out_dims: [u32], mut out_rgba: [u8]) -> i64 = "bm_crypto_decode_image_rgba"
     fn format_local_time(ts_ms: i64, use_24h: u32, mut out: [u8]) -> i64 = "bm_crypto_format_local_time"
+}
+
+pub struct EncryptedAttachment {
+    pub file_info_json: str
+    pub ciphertext: Vec<u8>
 }
 
 pub struct DecodedImage {
     pub width: u32
     pub height: u32
+    pub orig_width: u32 = 0u32
+    pub orig_height: u32 = 0u32
     pub rgba: Vec<u8>
 }
 
@@ -416,22 +424,58 @@ pub fn decrypt_attachment(ciphertext: [u8], file_json: str) -> Result<Vec<u8>, s
     }
 }
 
+pub fn encrypt_attachment(plaintext: [u8]) -> Result<EncryptedAttachment, str> needs { CryptoFfi } {
+    let cap: u64 = plaintext.len() + 2048
+    let buf: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.encrypt_attachment(plaintext, mut buf.items.slice_mut(0, cap))
+    if r < 0 {
+        return .Err("attachment encrypt failed")
+    }
+    let total = r.to_u64()
+    if total > cap {
+        buf = Vec.filled(total, 0u8)
+        let r2 = CryptoFfi.encrypt_attachment(plaintext, mut buf.items.slice_mut(0, total))
+        if r2 != r {
+            return .Err("attachment encrypt failed")
+        }
+    }
+    if total < 4 {
+        return .Err("attachment encrypt truncated")
+    }
+    let info_len: u64 = buf[0].to_u64() |
+        (buf[1].to_u64() << 8) |
+        (buf[2].to_u64() << 16) |
+        (buf[3].to_u64() << 24)
+    if 4 + info_len > total {
+        return .Err("attachment encrypt invalid header")
+    }
+    let file_info_json = read_utf8_prefix(buf.view_of()[4..(4 + info_len)], info_len)
+    let ct_start = 4 + info_len
+    let ciphertext: Vec<u8> = buf.view_of()[ct_start..total].to_vec()
+    .Ok(EncryptedAttachment {
+        file_info_json
+        ciphertext: move ciphertext
+    })
+}
+
 pub fn decode_image_rgba(data: [u8], max_w: u32, max_h: u32) -> Result<DecodedImage, str> needs { CryptoFfi } {
-    let dims: Vec<u32> = Vec.filled(2, 0u32)
+    let dims: Vec<u32> = Vec.filled(4, 0u32)
     let empty: Vec<u8> = []
-    let need_i = CryptoFfi.decode_image_rgba(data, max_w, max_h, mut dims.items.slice_mut(0, 2), mut empty.items.slice_mut(0, 0))
+    let need_i = CryptoFfi.decode_image_rgba(data, max_w, max_h, mut dims.items.slice_mut(0, 4), mut empty.items.slice_mut(0, 0))
     if need_i <= 0 {
         return .Err("unsupported or corrupt image")
     }
     let need = need_i.to_u64()
     let buf: Vec<u8> = Vec.filled(need, 0u8)
-    let got = CryptoFfi.decode_image_rgba(data, max_w, max_h, mut dims.items.slice_mut(0, 2), mut buf.items.slice_mut(0, need))
+    let got = CryptoFfi.decode_image_rgba(data, max_w, max_h, mut dims.items.slice_mut(0, 4), mut buf.items.slice_mut(0, need))
     if got != need_i {
         .Err("image decode failed")
     } else {
         .Ok(DecodedImage {
             width: dims[0]
             height: dims[1]
+            orig_width: dims[2]
+            orig_height: dims[3]
             rgba: move buf
         })
     }

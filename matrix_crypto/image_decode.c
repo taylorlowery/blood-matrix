@@ -184,6 +184,10 @@ int64_t bm_crypto_decode_image_rgba(
 
     out_dims[0] = dst_w;
     out_dims[1] = dst_h;
+    if (out_dims_len >= 4) {
+        out_dims[2] = src_w;
+        out_dims[3] = src_h;
+    }
     size_t need = (size_t)dst_w * (size_t)dst_h * 4;
 
     if (!out_rgba || out_cap < need) {

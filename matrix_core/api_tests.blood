@@ -387,3 +387,61 @@ test "profile and device APIs fetch and update cleanly" {
         rename_device(s, "DEV1", "Workstation")?
     }
 }
+
+test "upload_media sends POST bytes with Content-Type and returns mxc URI" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_post(
+            "/_matrix/media/v3/upload",
+            200u16,
+            r#"{"content_uri":"mxc://example.org/up1"}"#,
+        )
+        let raw = std.bytes.of_str("PNGDATA")
+        let uri = upload_media(sample_session(), "meme cat.png", "image/png", move raw)?
+        assert uri == "mxc://example.org/up1"
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 1
+        assert reqs[0].url == "https://hs.example.org/_matrix/media/v3/upload?filename=meme%20cat.png"
+        assert reqs[0].headers.get("content-type") == .Some("image/png")
+        assert reqs[0].headers.get("authorization") == .Some("Bearer syt_secret_token")
+    }
+}
+
+test "inject_mxc_url_into_file_json and build_media_event_content_json build plain and E2EE payloads" {
+    let injected = inject_mxc_url_into_file_json(r#"{"v":"v2","iv":"abc"}"#, "mxc://example.org/enc1")
+    assert injected == r#"{"v":"v2","iv":"abc","url":"mxc://example.org/enc1"}"#
+
+    let plain = build_media_event_content_json(
+        "m.image",
+        "cute meme",
+        "meme.png",
+        "image/png",
+        1024,
+        640u32,
+        480u32,
+        "mxc://example.org/p1",
+        .None,
+        .None,
+    )
+    assert plain.contains("\"msgtype\":\"m.image\"")
+    assert plain.contains("\"body\":\"cute meme\"")
+    assert plain.contains("\"filename\":\"meme.png\"")
+    assert plain.contains("\"w\":640,\"h\":480")
+    assert plain.contains("\"url\":\"mxc://example.org/p1\"")
+
+    let enc = build_media_event_content_json(
+        "m.image",
+        "secret.png",
+        "secret.png",
+        "image/png",
+        2048,
+        800u32,
+        600u32,
+        "mxc://example.org/enc1",
+        .Some(injected),
+        .Some(r"$parent1"),
+    )
+    assert enc.contains("\"file\":{\"v\":\"v2\"")
+    assert enc.contains(r#""m.in_reply_to":{"event_id":"$parent1"}"#)
+    assert !enc.contains("\"url\":\"mxc://example.org/enc1\",")
+}

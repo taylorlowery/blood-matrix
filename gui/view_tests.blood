@@ -422,3 +422,56 @@ test "rich message view renders inline emojis and mention pills headlessly" {
     w.input_with(mut s, .Activate { id: btn }, draw, noop_on)
     assert s.emoji_picker_event_id == .Some(r"$mn1")
 }
+
+test "composer attach button, preview strip, remove button, and send work headlessly" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let sh = ui.FakeShell {}
+
+    // Click + Attach button in composer_bar
+    let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let attach_btn = ui.key("chat_root").child("main_pane").child("composer_bar").child("attach_btn")
+    w0.input_with(mut s, .Activate { id: attach_btn }, draw, noop_on)
+
+    // Stage an image with thumbnail preview and a PDF file attachment
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "meme.png"
+        mime_type: "image/png"
+        is_image: true
+        bytes: [1u8, 2u8, 3u8]
+        orig_w: 640u32
+        orig_h: 480u32
+        preview: .Some(MediaImageRef { width: 88.0, height: 66.0, image: ui.ImageId.none() })
+    }))
+    let _ = reduce(mut s, .AttachmentStaged(PendingAttachment {
+        filename: "notes.pdf"
+        mime_type: "application/pdf"
+        is_image: false
+        bytes: [4u8, 5u8, 6u8]
+        preview: .None
+    }))
+    assert s.pending_attachments.len() == 2
+
+    // Remove first attachment via preview bar × button
+    let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let rm1 = ui.key("chat_root").child("main_pane").child("attach_bar").child("att_1").child("rm_att_1")
+    w1.input_with(mut s, .Activate { id: rm1 }, draw, noop_on)
+    assert s.pending_attachments.len() == 1
+    assert s.pending_attachments[0].filename == "notes.pdf"
+
+    // Send remaining attachment via send_btn
+    let w2 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let send_btn = ui.key("chat_root").child("main_pane").child("composer_bar").child("send_btn")
+    w2.input_with(mut s, .Activate { id: send_btn }, draw, noop_on)
+    assert s.pending_attachments.is_empty()
+    assert s.sending_attachments
+}

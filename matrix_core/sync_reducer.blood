@@ -320,7 +320,7 @@ fn apply_pending_to_event(mut room: RoomState, ev_in: TimelineEvent) -> Timeline
 fn populate_media_fields(mut ev: TimelineEvent, content: std.json.Cursor) {
     let mt = content.str_or("msgtype", "m.text") ?? "m.text"
     ev.msgtype = mt.clone()
-    if mt == "m.image" || mt == "m.sticker" {
+    if mt == "m.image" || mt == "m.sticker" || mt == "m.file" || mt == "m.video" || mt == "m.audio" {
         match content.opt_field("file") ?? .None {
             .Some(fc) => {
                 let raw_b = fc.raw() ?? []

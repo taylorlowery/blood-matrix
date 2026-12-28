@@ -909,6 +909,11 @@ fn draw_message(
                         }
                     }
                 }
+            } else if ev.msgtype == "m.file" || ev.msgtype == "m.video" || ev.msgtype == "m.audio" {
+                v.row("file_row", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                    blood_badge(mut v, "file_badge", "FILE", p.chip_bg, p.scarlet_text, p.border_accent)
+                    v.text("body", ev.body, body_st)
+                }
             } else {
                 let clean_body = strip_reply_fallback(ev.body, ev.reply_to_event_id.is_some())
                 let jumbo = is_jumbo_emoji_message(clean_body)
@@ -1090,6 +1095,66 @@ fn draw_emoji_picker(
     }
 }
 
+fn truncate_filename(name: str, max_len: u64) -> str {
+    if name.len() <= max_len {
+        return name.clone()
+    }
+    let end = name.floor_char_boundary(if max_len > 3 { max_len - 3 } else { max_len })
+    let prefix = name[0..end].clone()
+    "$prefix..."
+}
+
+fn draw_attach_bar(s: AppState, mut v: ui.View<Msg>) {
+    let p = blood_palette()
+    let bar_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.crimson)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(8.0)
+    })
+    let item_st = v.style(ui.Style {
+        bg: .Some(p.surface_elevated)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 6.0)
+    })
+    let name_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let meta_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        font: ui.Font { size_pt: 11.0 }
+    })
+    let rm_st = blood_danger_btn_style(mut v, p)
+    let ghost_st = blood_ghost_btn_style(mut v, p)
+
+    v.row("attach_bar", ui.Box { align: .Center, gap: 8.0, style: bar_st }) { mut v =>
+        for att in s.pending_attachments {
+            v.row("att_${att.id}", ui.Box { w: .Hug, align: .Center, gap: 8.0, style: item_st }) { mut v =>
+                match att.preview {
+                    .Some(mi) => {
+                        v.image("thumb", ui.Size { w: mi.width, h: mi.height }, mi.image)
+                    }
+                    .None => {
+                        blood_badge(mut v, "fbadge", "FILE", p.chip_bg, p.scarlet_text, p.border_accent)
+                    }
+                }
+                v.col("meta", ui.Box { w: .Hug, gap: 2.0 }) { mut v =>
+                    v.text("fname", truncate_filename(att.filename, 24), name_st)
+                    v.text("fsize", format_byte_size(att.bytes.len()), meta_st)
+                }
+                v.button_styled("rm_att_${att.id}", "×", rm_st, .RemoveAttachment(att.id))
+            }
+        }
+        if s.pending_attachments.len() > 1 {
+            v.button_styled("clear_att_btn", "Clear", ghost_st, .ClearAttachments)
+        }
+    }
+}
+
 fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
     let p = blood_palette()
     let pane_st = v.style(ui.Style { bg: .Some(p.void_bg), pad: ui.Insets.all(14.0) })
@@ -1187,13 +1252,15 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
 
                         if room.is_encrypted {
                             let e2ee_msg = if s.backup_status.is_some() {
-                                "End-to-end encrypted"
+                                "End-to-end encrypted · Ctrl+V to paste images"
                             } else if s.crypto_ready {
-                                "End-to-end encrypted — open Settings -> Security for verification"
+                                "End-to-end encrypted — open Settings -> Security · Ctrl+V to paste images"
                             } else {
                                 "Initializing E2EE..."
                             }
                             v.text("e2ee_note", e2ee_msg, muted_st)
+                        } else {
+                            v.text("paste_hint", "Ctrl+V to paste images", muted_st)
                         }
 
                         match s.compose_mode {
@@ -1217,15 +1284,24 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                             .None => ()
                         }
 
+                        if !s.pending_attachments.is_empty() {
+                            draw_attach_bar(s, mut v)
+                        }
+
                         v.row("composer_bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.button_styled("attach_btn", "+ Attach", subtle_st, .RequestAttachFile)
                             v.field("composer", "Message", s.composer, ui.FieldSpec { style: field_st }) { move val =>
                                 Msg.ComposerChanged(val)
                             }
                             attach_paste_shortcuts(mut v, .Composer)
                             v.on_key(.Enter, ui.Mods {}, .SubmitComposer)
-                            let send_lbl = match s.compose_mode {
-                                .Edit { .. } => "Save"
-                                _ => "Send"
+                            let send_lbl = if s.sending_attachments {
+                                "Uploading..."
+                            } else {
+                                match s.compose_mode {
+                                    .Edit { .. } => "Save"
+                                    _ => "Send"
+                                }
                             }
                             v.button_styled("send_btn", send_lbl, send_st, .SubmitComposer)
                         }

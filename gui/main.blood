@@ -26,6 +26,117 @@ fn read_clipboard_wl_paste() -> str needs { std.sys.Process } {
     }
 }
 
+fn wl_paste_list_types() -> Vec<str> needs { std.sys.Process } {
+    let cmd = std.sys.command("wl-paste")
+    cmd.args = ["--list-types"]
+    cmd.timeout_ns = 1_000_000_000
+    let res = try { std.sys.Process.run_status(cmd)? }
+    match res {
+        .Ok(out) => {
+            if out.status == std.sys.Exit.Code(0) && !out.timed_out {
+                let types: Vec<str> = []
+                for line in out.stdout.split("\n") {
+                    let t = line.trim()
+                    if !t.is_empty() {
+                        types.push(t)
+                    }
+                }
+                move types
+            } else {
+                []
+            }
+        }
+        .Err(_) => []
+    }
+}
+
+fn pick_clipboard_image_mime(types: Vec<str>) -> Option<(str, str)> {
+    if types.contains("image/png") {
+        .Some(("image/png", "pasted.png"))
+    } else if types.contains("image/webp") {
+        .Some(("image/webp", "pasted.webp"))
+    } else if types.contains("image/jpeg") {
+        .Some(("image/jpeg", "pasted.jpg"))
+    } else if types.contains("image/gif") {
+        .Some(("image/gif", "pasted.gif"))
+    } else {
+        .None
+    }
+}
+
+fn read_clipboard_image_bytes(mime: str) -> Vec<u8> needs { std.sys.Process } {
+    let cmd = std.sys.command("wl-paste")
+    cmd.args = ["--type", mime.clone()]
+    cmd.timeout_ns = 2_000_000_000
+    let res = try { std.sys.run_bytes(cmd, 25_000_000)? }
+    match res {
+        .Ok(out) => {
+            if out.status == std.sys.Exit.Code(0) && !out.timed_out && !out.truncated {
+                move out.stdout
+            } else {
+                []
+            }
+        }
+        .Err(_) => []
+    }
+}
+
+fn path_basename(path: str) -> str {
+    let parts = path.split("/")
+    if parts.is_empty() {
+        "file"
+    } else {
+        let last = parts[parts.len() - 1].trim()
+        if last.is_empty() { "file" } else { last }
+    }
+}
+
+fn stage_raw_attachment(
+    filename: str,
+    mime_type: str,
+    is_image: bool,
+    move bytes: Vec<u8>,
+) -> Msg needs { matrix_crypto.CryptoFfi } {
+    if is_image {
+        match matrix_crypto.decode_image_rgba(bytes.view_of(), 88u32, 66u32) {
+            .Ok(dec) => Msg.AttachmentStagedRaw {
+                filename: filename.clone()
+                mime_type: mime_type.clone()
+                is_image: true
+                bytes: move bytes
+                orig_w: dec.orig_width
+                orig_h: dec.orig_height
+                thumb_w: dec.width
+                thumb_h: dec.height
+                thumb_rgba: move dec.rgba
+            }
+            .Err(_) => Msg.AttachmentStagedRaw {
+                filename: filename.clone()
+                mime_type: mime_type.clone()
+                is_image: true
+                bytes: move bytes
+                orig_w: 0u32
+                orig_h: 0u32
+                thumb_w: 0u32
+                thumb_h: 0u32
+                thumb_rgba: []
+            }
+        }
+    } else {
+        Msg.AttachmentStagedRaw {
+            filename: filename.clone()
+            mime_type: mime_type.clone()
+            is_image: false
+            bytes: move bytes
+            orig_w: 0u32
+            orig_h: 0u32
+            thumb_w: 0u32
+            thumb_h: 0u32
+            thumb_rgba: []
+        }
+    }
+}
+
 fn flush_outgoing_crypto(
     session: matrix_core.Session,
     h: matrix_crypto.CryptoHandle,
@@ -505,11 +616,105 @@ fn execute_action(
             }
         }
         .ReadClipboard { target } => {
+            if target == PasteTarget.Composer {
+                match pick_clipboard_image_mime(wl_paste_list_types()) {
+                    .Some((mime, fname)) => {
+                        let raw = read_clipboard_image_bytes(mime)
+                        if !raw.is_empty() {
+                            return .Some(stage_raw_attachment(fname, mime, true, move raw))
+                        }
+                    }
+                    .None => ()
+                }
+            }
             let text = read_clipboard_wl_paste()
             .Some(Msg.ClipboardPasted(target, text))
         }
+        .PickFile => {
+            let cmd = std.sys.command("zenity")
+            cmd.args = ["--file-selection", "--title=Attach image or file"]
+            cmd.timeout_ns = 300_000_000_000
+            let res = try { std.sys.Process.run_status(cmd)? }
+            match res {
+                .Ok(out) => {
+                    if out.status != std.sys.Exit.Code(0) || out.timed_out {
+                        return .None
+                    }
+                    let path = out.stdout.trim()
+                    if path.is_empty() {
+                        return .None
+                    }
+                    let read_res = try { std.sys.Fs.read(path)? }
+                    match read_res {
+                        .Ok(bytes) => {
+                            if bytes.len() > 50 * 1024 * 1024 {
+                                return .Some(Msg.StatusMessage("File too large (max 50 MB)"))
+                            }
+                            let fname = path_basename(path)
+                            let (mime, is_img) = detect_mime_from_bytes_and_name(bytes.view_of(), fname)
+                            .Some(stage_raw_attachment(fname, mime, is_img, move bytes))
+                        }
+                        .Err(_) => .Some(Msg.StatusMessage("Could not read selected file."))
+                    }
+                }
+                .Err(_) => .Some(Msg.StatusMessage("Could not launch file picker (zenity)."))
+            }
+        }
+        .SendAttachment { session, room_id, txn_id, filename, caption, mime_type, is_image, bytes, orig_w, orig_h, reply_to, encrypted } => {
+            let msgtype = if is_image { "m.image" } else { "m.file" }
+            let size_bytes = bytes.len()
+            let res: Result<str, str> = if encrypted {
+                match matrix_crypto.encrypt_attachment(bytes.view_of()) {
+                    .Ok(enc) => {
+                        match matrix_core.live_upload_media(session, filename, "application/octet-stream", move enc.ciphertext) {
+                            .Ok(mxc_url) => {
+                                let file_json = matrix_core.inject_mxc_url_into_file_json(enc.file_info_json, mxc_url)
+                                let content_json = matrix_core.build_media_event_content_json(
+                                    msgtype,
+                                    caption,
+                                    filename,
+                                    mime_type,
+                                    size_bytes,
+                                    orig_w,
+                                    orig_h,
+                                    mxc_url,
+                                    .Some(file_json),
+                                    reply_to,
+                                )
+                                send_encrypted_message_like(session, room_id, txn_id, "m.room.message", content_json, crypto)
+                            }
+                            .Err(e) => .Err(e)
+                        }
+                    }
+                    .Err(e) => .Err(e)
+                }
+            } else {
+                match matrix_core.live_upload_media(session, filename, mime_type, bytes.clone()) {
+                    .Ok(mxc_url) => {
+                        let content_json = matrix_core.build_media_event_content_json(
+                            msgtype,
+                            caption,
+                            filename,
+                            mime_type,
+                            size_bytes,
+                            orig_w,
+                            orig_h,
+                            mxc_url,
+                            .None,
+                            reply_to,
+                        )
+                        matrix_core.live_send_raw_room_event(session, room_id, "m.room.message", txn_id, content_json)
+                    }
+                    .Err(e) => .Err(e)
+                }
+            }
+            match res {
+                .Ok(_) => .Some(Msg.AttachmentSendFinished(.None))
+                .Err(err) => .Some(Msg.AttachmentSendFinished(.Some("Upload failed: $err")))
+            }
+        }
         .SendText { session, room_id, txn_id, body, reply_to, encrypted } => {
-            let res = if encrypted {
+            let res: Result<str, str> = if encrypted {
                 let c = plain_text_content_json(body, reply_to)
                 send_encrypted_message_like(session, room_id, txn_id, "m.room.message", c, crypto)
             } else {
@@ -521,7 +726,7 @@ fn execute_action(
             }
         }
         .EditText { session, room_id, txn_id, target_event_id, new_body, encrypted } => {
-            let res = if encrypted {
+            let res: Result<str, str> = if encrypted {
                 let c = edit_content_json(target_event_id, new_body)
                 send_encrypted_message_like(session, room_id, txn_id, "m.room.message", c, crypto)
             } else {
@@ -539,7 +744,7 @@ fn execute_action(
             }
         }
         .SendReaction { session, room_id, txn_id, event_id, key, encrypted } => {
-            let res = if encrypted {
+            let res: Result<str, str> = if encrypted {
                 let c = reaction_content_json(event_id, key)
                 send_encrypted_message_like(session, room_id, txn_id, "m.reaction", c, crypto)
             } else {
@@ -577,6 +782,8 @@ fn dispatch_actions(
         match act {
             .Sync { .. } => { let _ = sync_sink.try_send(act.clone()) }
             .FetchMedia { .. } => { let _ = media_sink.try_send(act.clone()) }
+            .PickFile => { let _ = media_sink.try_send(act.clone()) }
+            .SendAttachment { .. } => { let _ = media_sink.try_send(act.clone()) }
             _ => { let _ = act_sink.try_send(act.clone()) }
         }
     }
@@ -856,6 +1063,27 @@ pub fn main() -> u8 {
                                         } else {
                                             Msg.MediaFailed(url)
                                         }
+                                    }
+                                    .AttachmentStagedRaw { filename, mime_type, is_image, bytes, orig_w, orig_h, thumb_w, thumb_h, thumb_rgba } => {
+                                        let preview: Option<MediaImageRef> = if thumb_w > 0u32 && thumb_h > 0u32 && !thumb_rgba.is_empty() {
+                                            let img = sh.upload_image(thumb_rgba.view_of(), thumb_w.to_u64(), thumb_h.to_u64())
+                                            if img != ui.ImageId.none() {
+                                                .Some(MediaImageRef { width: thumb_w.to_f32(), height: thumb_h.to_f32(), image: img })
+                                            } else {
+                                                .None
+                                            }
+                                        } else {
+                                            .None
+                                        }
+                                        Msg.AttachmentStaged(PendingAttachment {
+                                            filename
+                                            mime_type
+                                            is_image
+                                            bytes: move bytes
+                                            orig_w
+                                            orig_h
+                                            preview
+                                        })
                                     }
                                     other => move other
                                 }

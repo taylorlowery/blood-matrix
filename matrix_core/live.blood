@@ -183,6 +183,26 @@ pub fn live_download_media(session: Session, mxc_url: str) -> Result<Vec<u8>, st
     }
 }
 
+pub fn live_upload_media(session: Session, filename: str, content_type: str, move data: Vec<u8>) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { upload_media(session, filename, content_type, move data)? }
+        match res {
+            .Ok(uri) => .Ok(uri)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_send_raw_room_event(session: Session, room_id: str, ev_type: str, txn_id: str, content_json: str) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { send_raw_room_event(session, room_id, ev_type, txn_id, content_json)? }
+        match res {
+            .Ok(ev_id) => .Ok(ev_id)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
 pub fn live_fetch_backup_keys_only(session: Session) -> Result<BackupKeysDownload, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
         let res = try { fetch_backup_keys_only(session)? }

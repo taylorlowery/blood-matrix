@@ -424,6 +424,101 @@ pub fn download_media(session: Session, mxc_url: str) -> Vec<u8> needs { http.Ca
     resp2.bytes().to_vec()
 }
 
+pub fn upload_media(
+    session: Session,
+    filename: str,
+    content_type: str,
+    move data: Vec<u8>,
+) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let url = if filename.is_empty() {
+        "$base/_matrix/media/v3/upload"
+    } else {
+        let fn_enc = url_encode_segment(filename)
+        "$base/_matrix/media/v3/upload?filename=$fn_enc"
+    }
+    let req0 = build_auth_request(.Post, url, session.access_token)?
+    let req1 = try { req0.with_header("Content-Type", content_type)? } catch {
+        _ => fail MatrixError.InvalidUrl { detail: "invalid Content-Type header" }
+    }
+    let req = req1.with_bytes_body(move data)
+    let resp = execute_checked(req)?
+    let cur = std.json.Cursor.new(resp.bytes())
+    try { cur.field("content_uri")?.as_str()? } catch {
+        std.json.Bad { .. } => fail MatrixError.MissingField { name: "content_uri" }
+    }
+}
+
+pub fn send_raw_room_event(
+    session: Session,
+    room_id: str,
+    ev_type: str,
+    txn_id: str,
+    content_json: str,
+) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let e_enc = url_encode_segment(ev_type)
+    let t_enc = url_encode_segment(txn_id)
+    let url = "$base/_matrix/client/v3/rooms/$r_enc/send/$e_enc/$t_enc"
+    let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(content_json)
+    let resp = execute_checked(req)?
+    parse_event_id_response(resp)?
+}
+
+pub fn inject_mxc_url_into_file_json(file_info_json: str, mxc_url: str) -> str {
+    let trimmed = file_info_json.trim()
+    let em = std.json.encode(mxc_url)
+    if trimmed.ends_with("}") && trimmed.len() >= 2 {
+        let head = trimmed[0..(trimmed.len() - 1)].clone()
+        if head.trim() == "{" {
+            "{\"url\":$em}"
+        } else {
+            "$head,\"url\":$em}"
+        }
+    } else {
+        "{\"url\":$em}"
+    }
+}
+
+pub fn build_media_event_content_json(
+    msgtype: str,
+    body: str,
+    filename: str,
+    mime_type: str,
+    size_bytes: u64,
+    w: u32,
+    h: u32,
+    mxc_url: str,
+    encrypted_file_json: Option<str>,
+    reply_to: Option<str>,
+) -> str {
+    let emt = std.json.encode(msgtype)
+    let eb = std.json.encode(body)
+    let efn = std.json.encode(filename)
+    let emime = std.json.encode(mime_type)
+    let info_json = if w > 0u32 && h > 0u32 {
+        "{\"mimetype\":$emime,\"size\":$size_bytes,\"w\":$w,\"h\":$h}"
+    } else {
+        "{\"mimetype\":$emime,\"size\":$size_bytes}"
+    }
+    let media_field = match encrypted_file_json {
+        .Some(fj) => "\"file\":$fj"
+        .None => {
+            let eu = std.json.encode(mxc_url)
+            "\"url\":$eu"
+        }
+    }
+    let rel_field = match reply_to {
+        .Some(rid) => {
+            let er = std.json.encode(rid)
+            ",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":$er}}"
+        }
+        .None => ""
+    }
+    "{\"msgtype\":$emt,\"body\":$eb,\"filename\":$efn,\"info\":$info_json,$media_field$rel_field}"
+}
+
 pub fn fetch_profile(session: Session, user_id: str) -> UserProfile needs { http.Call } fails { MatrixError } {
     let u_enc = url_encode_segment(user_id)
     let body = execute_raw_request(session, "GET", "/_matrix/client/v3/profile/$u_enc", "")?

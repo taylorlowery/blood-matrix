@@ -795,3 +795,32 @@ test "multi-emoji reactions track event IDs and redactions decrement or remove g
     assert reaction_count(ev3, "🔥") == 1
     assert reaction_count(ev3, "🩸") == 1
 }
+
+test "sync extracts media_url and media_file_json for m.file events" {
+    let payload = r#"{
+      "next_batch": "s20",
+      "rooms": {
+        "join": {
+          "!files:example.org": {
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$f1",
+                  "type": "m.room.message",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 500,
+                  "content": {"msgtype": "m.file", "body": "notes.pdf", "url": "mxc://example.org/pdf1"}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, payload)?
+    let ev = st.rooms.get("!files:example.org")?.timeline[0].clone()
+    assert ev.msgtype == "m.file"
+    assert ev.media_url == "mxc://example.org/pdf1"
+    assert ev.body == "notes.pdf"
+}
