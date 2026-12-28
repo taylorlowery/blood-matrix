@@ -116,6 +116,7 @@ fn parse_verify_poll(json: str) -> VerifyPoll {
     let b = std.bytes.of_str(json)
     let c = std.json.Cursor.new(b.view_of())
     let has_backup = c.bool_or("has_backup_key", false) ?? false
+    let dev_verified = c.bool_or("device_verified", false) ?? false
     let active: Option<VerifyFlow> = match c.opt_field("active") ?? .None {
         .Some(ac) => {
             let fid = ac.str_or("flow_id", "") ?? ""
@@ -154,6 +155,7 @@ fn parse_verify_poll(json: str) -> VerifyPoll {
     }
     VerifyPoll {
         has_backup_key: has_backup
+        device_verified: dev_verified
         active
     }
 }

@@ -318,14 +318,14 @@ test "SavedSessionLoaded restores chat session, initializes crypto, and SignOut 
     }
     let acts = reduce(mut s, .SavedSessionLoaded(.Some(saved)))
     assert s.screen == Screen.Chat
-    assert s.client.next_batch == .Some("saved_b1")
+    assert s.client.next_batch.is_none()
     let saw_crypto = false
     let saw_sync = false
     for a in acts {
         match a {
             .InitCrypto { .. } => saw_crypto = true
             .Sync { since, .. } => {
-                assert since == .Some("saved_b1")
+                assert since.is_none()
                 saw_sync = true
             }
             _ => ()
@@ -519,10 +519,12 @@ test "gossipped backup key automatically triggers ImportBackupFromGossip once" {
 
     let poll = VerifyPoll {
         has_backup_key: true
+        device_verified: true
         active: .None
     }
     let a1 = reduce(mut s, .VerificationUpdated(poll.clone()))
     assert s.has_backup_key
+    assert s.device_verified
     assert s.backup_auto_tried
     assert s.unlocking_backup
     assert a1.len() == 1

@@ -48,6 +48,7 @@ pub struct VerifyFlow {
 @derive(Eq)
 pub struct VerifyPoll {
     pub has_backup_key: bool = false
+    pub device_verified: bool = false
     pub active: Option<VerifyFlow> = .None
 }
 
@@ -140,6 +141,7 @@ pub struct AppState {
     pub verify_in_flight: str = ""
     pub dismissed_verify_flows: Set<str> = Set.new()
     pub has_backup_key: bool = false
+    pub device_verified: bool = false
     pub backup_auto_tried: bool = false
     pub emoji_images: Map<str, ui.ImageId> = Map.new()
     pub logging_in: bool = false
@@ -493,6 +495,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         }
         .VerificationUpdated(poll) => {
             s.has_backup_key = poll.has_backup_key
+            s.device_verified = poll.device_verified
             match poll.active {
                 .Some(vf) => {
                     let finished = vf.stage == "done" || vf.stage == "cancelled"
@@ -585,14 +588,14 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             match opt {
                 .Some(saved) => {
                     s.client = matrix_core.new_client_state(saved.session.user_id)
-                    s.client.next_batch = saved.next_batch.clone()
+                    s.client.next_batch = .None
                     s.session = .Some(saved.session.clone())
                     s.screen = Screen.Chat
                     s.status_error = .None
                     actions.push(Action.InitCrypto { session: saved.session.clone() })
                     actions.push(Action.Sync {
                         session: saved.session
-                        since: saved.next_batch
+                        since: .None
                     })
                 }
                 .None => ()
@@ -611,6 +614,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.verify_in_flight = ""
             s.dismissed_verify_flows = Set.new()
             s.has_backup_key = false
+            s.device_verified = false
             s.backup_auto_tried = false
             s.session = .Some(sess.clone())
             s.screen = Screen.Chat
@@ -641,6 +645,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.verify_in_flight = ""
             s.dismissed_verify_flows = Set.new()
             s.has_backup_key = false
+            s.device_verified = false
             s.backup_auto_tried = false
             s.status_error = .None
             actions.push(Action.ClearSession)

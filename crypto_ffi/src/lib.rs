@@ -630,11 +630,35 @@ fn emojis_to_json(emojis: Option<[matrix_sdk_crypto::Emoji; 7]>) -> Vec<Value> {
 }
 
 fn poll_verification_inner(h: &CryptoHandle) -> Result<String, String> {
-    let has_backup_key = h
-        .rt
-        .block_on(h.machine.backup_machine().get_backup_keys())
-        .map(|k| k.decryption_key.is_some())
-        .unwrap_or(false);
+    let (has_backup_key, device_verified) = h.rt.block_on(async {
+        let saved = h
+            .machine
+            .backup_machine()
+            .get_backup_keys()
+            .await
+            .map(|k| k.decryption_key.is_some())
+            .unwrap_or(false);
+        let has_key = if saved {
+            true
+        } else {
+            h.machine
+                .store()
+                .get_secrets_from_inbox(&SecretName::RecoveryKey)
+                .await
+                .map(|items| !items.is_empty())
+                .unwrap_or(false)
+        };
+        let verified = if let Ok(Some(dev)) = h
+            .machine
+            .get_device(h.machine.user_id(), h.machine.device_id(), None)
+            .await
+        {
+            dev.is_verified()
+        } else {
+            false
+        } || h.machine.cross_signing_status().await.is_complete();
+        (has_key, verified)
+    });
 
     let own_uid = h.machine.user_id();
     let reqs = h.machine.get_verification_requests(own_uid);
@@ -694,6 +718,7 @@ fn poll_verification_inner(h: &CryptoHandle) -> Result<String, String> {
 
     Ok(serde_json::json!({
         "has_backup_key": has_backup_key,
+        "device_verified": device_verified,
         "active": active,
     })
     .to_string())
@@ -896,14 +921,40 @@ fn import_backup_with_stored_key_inner(
     backup_version: &str,
     room_keys_json: &str,
 ) -> Result<String, String> {
-    let keys = h
-        .rt
-        .block_on(h.machine.backup_machine().get_backup_keys())
-        .map_err(|e| format!("get_backup_keys failed: {e}"))?;
-    let Some(dec_key) = keys.decryption_key else {
+    let (maybe_key, from_inbox) = h.rt.block_on(async {
+        let keys = h
+            .machine
+            .backup_machine()
+            .get_backup_keys()
+            .await
+            .map_err(|e| format!("get_backup_keys failed: {e}"))?;
+        if let Some(dk) = keys.decryption_key {
+            return Ok::<_, String>((Some(dk), false));
+        }
+
+        let inbox = h
+            .machine
+            .store()
+            .get_secrets_from_inbox(&SecretName::RecoveryKey)
+            .await
+            .map_err(|e| format!("get_secrets_from_inbox failed: {e}"))?;
+        for raw_secret in inbox.into_iter().rev() {
+            if let Ok(dk) = BackupDecryptionKey::from_base64(raw_secret.trim()) {
+                return Ok((Some(dk), true));
+            }
+        }
+        Ok((None, false))
+    })?;
+    let Some(dec_key) = maybe_key else {
         return Err("no gossipped backup decryption key stored yet".into());
     };
-    decrypt_and_import_room_keys(h, dec_key, backup_version, room_keys_json)
+    let out = decrypt_and_import_room_keys(h, dec_key, backup_version, room_keys_json)?;
+    if from_inbox {
+        let _ = h
+            .rt
+            .block_on(h.machine.store().delete_secrets_from_inbox(&SecretName::RecoveryKey));
+    }
+    Ok(out)
 }
 
 fn import_backup_inner(
@@ -1788,6 +1839,66 @@ mod tests {
         assert_eq!(res["imported"], 0);
         assert_eq!(res["total"], 0);
         assert_eq!(res["failed"], 0);
+
+        drop(h);
+        bm_crypto_close(id);
+    }
+
+    #[test]
+    fn import_backup_reads_gossipped_key_from_secrets_inbox() {
+        use matrix_sdk_crypto::store::types::{Changes, SecretsInboxItem};
+        use matrix_sdk_crypto::store::CryptoStore;
+        let dir = tempfile::tempdir().unwrap();
+        let uid = UserId::parse("@alice:example.org").unwrap();
+        let did: OwnedDeviceId = "DEVINB".into();
+        let key = BackupDecryptionKey::new();
+        let key_b64 = key.to_base64();
+
+        // Seed secrets_inbox through SqliteCryptoStore using the exact CryptoStore::save_changes path.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let store = rt
+            .block_on(SqliteCryptoStore::open(dir.path(), None))
+            .unwrap();
+        rt.block_on(async {
+            let mut changes = Changes::default();
+            changes.secrets.push(SecretsInboxItem {
+                secret_name: SecretName::RecoveryKey,
+                secret: key_b64.into(),
+            });
+            CryptoStore::save_changes(&store, changes).await.unwrap();
+            let _ = (&uid, &did);
+        });
+        drop(store);
+        drop(rt);
+
+        let id = open_inner(dir.path().to_str().unwrap(), "@alice:example.org", "DEVINB").unwrap();
+        let h = get_handle(id).unwrap();
+
+        let p1: Value = serde_json::from_str(&poll_verification_inner(&h).unwrap()).unwrap();
+        assert_eq!(p1["has_backup_key"], true);
+
+        let res: Value = serde_json::from_str(
+            &import_backup_with_stored_key_inner(&h, "1", r#"{"rooms":{}}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["imported"], 0);
+        assert_eq!(res["total"], 0);
+        assert_eq!(res["failed"], 0);
+
+        let remaining = h
+            .rt
+            .block_on(h.machine.store().get_secrets_from_inbox(&SecretName::RecoveryKey))
+            .unwrap();
+        assert!(remaining.is_empty());
+
+        let saved = h
+            .rt
+            .block_on(h.machine.backup_machine().get_backup_keys())
+            .unwrap();
+        assert!(saved.decryption_key.is_some());
 
         drop(h);
         bm_crypto_close(id);

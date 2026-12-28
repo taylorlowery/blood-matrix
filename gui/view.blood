@@ -292,6 +292,9 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             blood_badge(mut v, "app_pill", "MATRIX", p.chip_bg, p.bone_text, p.border_accent)
         }
         v.text("self_user", s.client.user_id, muted_st)
+        if s.device_verified {
+            blood_badge(mut v, "dev_verified", "VERIFIED", p.chip_bg, p.crimson, p.border_accent)
+        }
         match s.backup_status {
             .Some(st_txt) => blood_badge(mut v, "backup_ok", st_txt, p.chip_bg, p.bone_text, p.border_accent)
             .None => ()
@@ -350,9 +353,9 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                         }
                     } else if vf.stage == "done" {
                         let done_txt = if s.backup_status.is_some() {
-                            "✓ Verified & keys synced"
+                            "Verified & keys synced"
                         } else {
-                            "✓ Verified! Syncing room keys..."
+                            "Verified! Syncing room keys..."
                         }
                         v.text("verify_msg", done_txt, title_st)
                         v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
@@ -377,6 +380,12 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             .None => ()
         }
         v.button_styled("backup_btn", "Recovery Key", subtle_st, .ToggleBackupPanel)
+        if !s.show_backup_panel {
+            match s.backup_error {
+                .Some(err) => v.text("backup_err_banner", err, err_st)
+                .None => ()
+            }
+        }
         if s.show_backup_panel {
             v.col("backup_panel", ui.Box { gap: 6.0, style: backup_card_st }) { mut v =>
                 v.text("rk_lbl", "Element Recovery Key", muted_st)
