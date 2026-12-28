@@ -267,3 +267,25 @@ pub fn send_read_receipt(session: Session, room_id: str, event_id: str) needs { 
     let req = build_auth_request(.Post, url, session.access_token)?.with_json_body("{}")
     let _ = execute_checked(req)?
 }
+
+pub fn fetch_room_messages(
+    session: Session,
+    room_id: str,
+    from_token: Option<str>,
+    limit: u64,
+) -> str needs { http.Call } fails { MatrixError } {
+    let base = normalize_homeserver(session.homeserver)
+    let r_enc = url_encode_segment(room_id)
+    let url = match from_token {
+        .Some(tok) => {
+            let enc = url_encode_segment(tok)
+            "$base/_matrix/client/v3/rooms/$r_enc/messages?dir=b&limit=$limit&from=$enc"
+        }
+        .None => "$base/_matrix/client/v3/rooms/$r_enc/messages?dir=b&limit=$limit"
+    }
+    let req = build_auth_request(.Get, url, session.access_token)?
+    let resp = execute_checked(req)?
+    try { resp.text()? } catch {
+        e => fail MatrixError.Decode { detail: e.describe() }
+    }
+}

@@ -331,3 +331,184 @@ test "ephemeral typing and read receipts update room state" {
     assert readers.len() == 1
     assert readers[0] == "@carol:example.org"
 }
+
+test "sync captures prev_batch, encryption flag, canonical alias, and hero display names" {
+    let payload = r##"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!dm:example.org": {
+            "summary": {
+              "m.heroes": ["@bob:example.org"]
+            },
+            "state": {
+              "events": [
+                {"type": "m.room.encryption", "content": {"algorithm": "m.megolm.v1.aes-sha2"}},
+                {"type": "m.room.member", "state_key": "@bob:example.org", "content": {"displayname": "Bob"}}
+              ]
+            },
+            "timeline": {
+              "prev_batch": "pb_1",
+              "events": [
+                {
+                  "event_id": "$enc1",
+                  "type": "m.room.encrypted",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 500,
+                  "content": {"algorithm": "m.megolm.v1.aes-sha2", "session_id": "sess_abc", "ciphertext": "..."}
+                }
+              ]
+            }
+          },
+          "!alias:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.canonical_alias", "content": {"alias": "#blood:example.org"}}
+              ]
+            },
+            "timeline": {"events": []}
+          }
+        }
+      }
+    }"##
+
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, payload)?
+    let dm = st.rooms.get("!dm:example.org")?
+    assert dm.is_encrypted
+    assert dm.prev_batch == .Some("pb_1")
+    assert room_display_name(dm) == "Bob"
+    assert dm.timeline.len() == 1
+    assert dm.timeline[0].encrypted
+    assert dm.timeline[0].session_id == "sess_abc"
+
+    let alias_room = st.rooms.get("!alias:example.org")?
+    assert room_display_name(alias_room) == "#blood:example.org"
+}
+
+test "apply_messages_json prepends history in chronological order, deduplicates, and updates prev_batch" {
+    let sync_payload = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "timeline": {
+              "prev_batch": "pb_1",
+              "events": [
+                {
+                  "event_id": "$m3",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 300,
+                  "content": {"msgtype": "m.text", "body": "newest"}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    // /messages?dir=b returns chunk in reverse chronological order (newest -> oldest)
+    let page1 = r#"{
+      "start": "pb_1",
+      "end": "pb_0",
+      "chunk": [
+        {
+          "event_id": "$m3",
+          "type": "m.room.message",
+          "sender": "@bob:example.org",
+          "origin_server_ts": 300,
+          "content": {"msgtype": "m.text", "body": "newest"}
+        },
+        {
+          "event_id": "$m2",
+          "type": "m.room.message",
+          "sender": "@alice:example.org",
+          "origin_server_ts": 200,
+          "content": {"msgtype": "m.text", "body": "middle"}
+        },
+        {
+          "event_id": "$m1",
+          "type": "m.room.message",
+          "sender": "@bob:example.org",
+          "origin_server_ts": 100,
+          "content": {"msgtype": "m.text", "body": "oldest"}
+        }
+      ]
+    }"#
+    let page2 = r#"{"start":"pb_0","chunk":[]}"#
+
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, sync_payload)?
+    apply_messages_json(mut st, "!r:example.org", page1)?
+    let room = st.rooms.get("!r:example.org")?
+    assert room.history_loaded
+    assert room.has_more_history
+    assert room.prev_batch == .Some("pb_0")
+    assert room.timeline.len() == 3
+    assert room.timeline[0].event_id == r"$m1"
+    assert room.timeline[1].event_id == r"$m2"
+    assert room.timeline[2].event_id == r"$m3"
+
+    apply_messages_json(mut st, "!r:example.org", page2)?
+    let room2 = st.rooms.get("!r:example.org")?
+    assert !room2.has_more_history
+    assert room2.timeline.len() == 3
+}
+
+test "apply_messages_json keeps edits and reactions consistent with newer timeline events" {
+    let sync_payload = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "timeline": {
+              "prev_batch": "pb_1",
+              "events": [
+                {
+                  "event_id": "$e1",
+                  "type": "m.room.message",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 210,
+                  "content": {
+                    "msgtype": "m.text",
+                    "body": "* fixed",
+                    "m.new_content": {"msgtype": "m.text", "body": "fixed"},
+                    "m.relates_to": {"rel_type": "m.replace", "event_id": "$m1"}
+                  }
+                },
+                {
+                  "event_id": "$rx1",
+                  "type": "m.reaction",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 220,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$m1", "key": "❤️"}}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let older = r#"{
+      "start": "pb_1",
+      "chunk": [
+        {
+          "event_id": "$m1",
+          "type": "m.room.message",
+          "sender": "@alice:example.org",
+          "origin_server_ts": 100,
+          "content": {"msgtype": "m.text", "body": "typo"}
+        }
+      ]
+    }"#
+
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, sync_payload)?
+    apply_messages_json(mut st, "!r:example.org", older)?
+    let room = st.rooms.get("!r:example.org")?
+    assert room.timeline.len() == 1
+    assert room.timeline[0].body == "fixed"
+    assert room.timeline[0].edited
+    assert reaction_count(room.timeline[0], "❤️") == 1
+}

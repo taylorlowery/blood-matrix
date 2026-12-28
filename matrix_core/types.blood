@@ -33,19 +33,39 @@ pub struct TimelineEvent {
     pub reply_to_event_id: Option<str> = .None
     pub edited: bool = false
     pub redacted: bool = false
+    pub encrypted: bool = false
+    pub session_id: str = ""
     pub reactions: Vec<ReactionGroup> = []
+}
+
+@derive(Eq, Show)
+pub struct PendingReaction {
+    pub target_event_id: str
+    pub key: str
+    pub sender: str
 }
 
 @derive(Eq, Show)
 pub struct RoomState {
     pub room_id: str
     pub name: str = ""
+    pub canonical_alias: str = ""
+    pub hero_names: Vec<str> = []
+    pub member_names: Map<str, str> = Map.new()
     pub topic: str = ""
     pub is_direct: bool = false
+    pub is_encrypted: bool = false
     pub unread_count: u64 = 0
     pub highlight_count: u64 = 0
     pub last_event_ts: i64 = 0
+    pub prev_batch: Option<str> = .None
+    pub has_more_history: bool = true
+    pub history_loaded: bool = false
     pub timeline: Vec<TimelineEvent> = []
+    pub pending_edits: Map<str, str> = Map.new()
+    pub pending_edit_formats: Map<str, str> = Map.new()
+    pub pending_redactions: Vec<str> = []
+    pub pending_reactions: Vec<PendingReaction> = []
     pub typing_users: Vec<str> = []
     pub read_receipts: Map<str, Vec<str>> = Map.new()
 }
@@ -69,6 +89,10 @@ pub fn new_client_state(user_id: str) -> ClientState {
 pub fn room_display_name(room: RoomState) -> str {
     if !room.name.is_empty() {
         room.name.clone()
+    } else if !room.canonical_alias.is_empty() {
+        room.canonical_alias.clone()
+    } else if !room.hero_names.is_empty() {
+        std.text.join(room.hero_names, ", ")
     } else {
         room.room_id.clone()
     }

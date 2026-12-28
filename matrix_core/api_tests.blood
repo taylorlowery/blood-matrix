@@ -192,3 +192,26 @@ test "send_typing and send_read_receipt hit correct endpoints" {
         assert reqs[1].url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/receipt/m.read/%24ev9"
     }
 }
+
+test "fetch_room_messages hits /messages endpoint with bearer auth and optional from token" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/rooms/%21r%3Aexample.org/messages",
+            200u16,
+            r#"{"start":"s1","end":"s0","chunk":[]}"#,
+        )
+        let s = sample_session()
+        let raw1 = fetch_room_messages(s, "!r:example.org", .None, 50)?
+        assert raw1.contains("chunk")
+        let raw2 = fetch_room_messages(s, "!r:example.org", .Some("t123/abc"), 50)?
+        assert raw2.contains("s0")
+
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[0].method == http.Method.Get
+        assert reqs[0].url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/messages?dir=b&limit=50"
+        assert reqs[0].headers.get("authorization") == .Some("Bearer syt_secret_token")
+        assert reqs[1].url == "https://hs.example.org/_matrix/client/v3/rooms/%21r%3Aexample.org/messages?dir=b&limit=50&from=t123%2Fabc"
+    }
+}

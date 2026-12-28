@@ -1,6 +1,23 @@
 namespace gui
 
-fn execute_action(act: Action) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+fn read_clipboard_wl_paste() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("wl-paste")
+    cmd.args = ["--no-newline"]
+    cmd.timeout_ns = 1_000_000_000
+    let res = try { std.sys.Process.run_status(cmd)? }
+    match res {
+        .Ok(out) => {
+            if out.status == std.sys.Exit.Code(0) && !out.timed_out {
+                out.stdout
+            } else {
+                ""
+            }
+        }
+        .Err(_) => ""
+    }
+}
+
+fn execute_action(act: Action) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     match act {
         .Login { homeserver, username, password } => {
             match matrix_core.live_login(homeserver, username, password) {
@@ -13,6 +30,16 @@ fn execute_action(act: Action) -> Option<Msg> needs { std.sys.Net, std.sys.Dns, 
                 .Ok(body) => .Some(Msg.SyncApplied(body))
                 .Err(err) => .Some(Msg.SyncFailed(err))
             }
+        }
+        .FetchHistory { session, room_id, from_token } => {
+            match matrix_core.live_fetch_room_messages(session, room_id, from_token, 50) {
+                .Ok(body) => .Some(Msg.HistoryLoaded(room_id.clone(), body))
+                .Err(err) => .Some(Msg.HistoryFailed(room_id.clone(), err))
+            }
+        }
+        .ReadClipboard { target } => {
+            let text = read_clipboard_wl_paste()
+            .Some(Msg.ClipboardPasted(target, text))
         }
         .SendText { session, room_id, txn_id, body, reply_to } => {
             match matrix_core.live_send_text(session, room_id, txn_id, body, reply_to) {
@@ -72,7 +99,7 @@ fn dispatch_actions(
 fn worker_loop(
     rx: view std.sync.Channel<Action>,
     tx: view std.sync.Sink<Msg>,
-) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Process, std.tasks.Tasks } {
     loop {
         let act = try { rx.recv()? } catch {
             std.sync.ChannelClosed {} => break

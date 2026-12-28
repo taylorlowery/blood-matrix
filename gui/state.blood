@@ -6,6 +6,15 @@ pub enum Screen {
     Chat
 }
 
+@derive(Copy, Eq)
+pub enum PasteTarget {
+    Homeserver
+    Username
+    Password
+    RoomFilter
+    Composer
+}
+
 @derive(Eq)
 pub enum ComposeMode {
     Normal
@@ -17,11 +26,18 @@ pub enum Msg {
     HomeserverChanged(str)
     UsernameChanged(str)
     PasswordChanged(str)
+    PasswordMaskedChanged(str)
+    ToggleShowPassword
+    RequestPaste(PasteTarget)
+    ClipboardPasted(PasteTarget, str)
     SubmitLogin
     LoginSucceeded(matrix_core.Session)
     LoginFailed(str)
     SyncApplied(str)
     SyncFailed(str)
+    HistoryLoaded(str, str)
+    HistoryFailed(str, str)
+    LoadOlderMessages
     SelectRoom(str)
     FilterChanged(str)
     ComposerChanged(str)
@@ -38,6 +54,8 @@ pub enum Msg {
 pub enum Action {
     Login { homeserver: str, username: str, password: str }
     Sync { session: matrix_core.Session, since: Option<str> }
+    FetchHistory { session: matrix_core.Session, room_id: str, from_token: Option<str> }
+    ReadClipboard { target: PasteTarget }
     SendText { session: matrix_core.Session, room_id: str, txn_id: str, body: str, reply_to: Option<str> }
     EditText { session: matrix_core.Session, room_id: str, txn_id: str, target_event_id: str, new_body: str }
     RedactEvent { session: matrix_core.Session, room_id: str, event_id: str, txn_id: str }
@@ -51,6 +69,7 @@ pub struct AppState {
     pub homeserver: str = ""
     pub username: str = ""
     pub password: str = ""
+    pub show_password: bool = false
     pub logging_in: bool = false
     pub login_error: Option<str> = .None
     pub status_error: Option<str> = .None
@@ -60,6 +79,7 @@ pub struct AppState {
     pub room_filter: str = ""
     pub composer: str = ""
     pub compose_mode: ComposeMode = .Normal
+    pub loading_history_rooms: Set<str> = Set.new()
     pub next_txn: u64 = 1
     pub poll_armed: bool = false
 }
@@ -68,10 +88,110 @@ pub fn initial_state() -> AppState {
     AppState {}
 }
 
+fn split_utf8_chars(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pos: u64 = 0
+    while pos < s.len() {
+        let dec = std.text.decode_char(s, pos)
+        let step = if dec.len > 0 { dec.len } else { 1 }
+        let end = if pos + step <= s.len() { pos + step } else { s.len() }
+        out.push(s[pos..end].clone())
+        pos = end
+    }
+    out
+}
+
+pub fn mask_password(real: str) -> str {
+    let out = ""
+    for _ in split_utf8_chars(real) {
+        out.push("•")
+    }
+    out
+}
+
+pub fn apply_masked_password_edit(real: str, displayed_after: str) -> str {
+    if displayed_after.is_empty() {
+        return ""
+    }
+    let real_chars = split_utf8_chars(real)
+    let disp_chars = split_utf8_chars(displayed_after)
+    let disp_len = disp_chars.len()
+    let real_len = real_chars.len()
+
+    let prefix: u64 = 0
+    while prefix < disp_len && disp_chars[prefix] == "•" {
+        prefix += 1
+    }
+
+    if prefix == disp_len {
+        let out = ""
+        let keep = if disp_len < real_len { disp_len } else { real_len }
+        for i in 0..keep {
+            out.push(real_chars[i])
+        }
+        if disp_len > real_len {
+            for _ in real_len..disp_len {
+                out.push("•")
+            }
+        }
+        return out
+    }
+
+    let suffix: u64 = 0
+    while suffix < disp_len - prefix && disp_chars[disp_len - 1 - suffix] == "•" {
+        suffix += 1
+    }
+
+    let out = ""
+    let take_prefix = if prefix < real_len { prefix } else { real_len }
+    for i in 0..take_prefix {
+        out.push(real_chars[i])
+    }
+    for i in prefix..(disp_len - suffix) {
+        out.push(disp_chars[i])
+    }
+    if suffix > 0 && suffix <= real_len - take_prefix {
+        for i in (real_len - suffix)..real_len {
+            out.push(real_chars[i])
+        }
+    }
+    out
+}
+
+fn sanitize_single_line_paste(raw: str) -> str {
+    let out = ""
+    for ch in split_utf8_chars(raw) {
+        if ch != "\r" && ch != "\n" {
+            out.push(ch)
+        }
+    }
+    out
+}
+
 fn alloc_txn(mut s: AppState) -> str {
     let n = s.next_txn
     s.next_txn += 1
     "bm_$n"
+}
+
+fn maybe_queue_history(mut s: AppState, room_id: str, force: bool, mut actions: Vec<Action>) {
+    let .Some(sess) = s.session else { return }
+    if s.loading_history_rooms.contains(room_id) {
+        return
+    }
+    let .Some(room) = s.client.rooms.get_view(room_id) else { return }
+    if !room.has_more_history {
+        return
+    }
+    if !force && room.history_loaded {
+        return
+    }
+    let _ = s.loading_history_rooms.insert(room_id.clone())
+    actions.push(Action.FetchHistory {
+        session: sess.clone()
+        room_id: room_id.clone()
+        from_token: room.prev_batch.clone()
+    })
 }
 
 pub fn visible_room_ids(s: AppState) -> Vec<str> {
@@ -108,12 +228,12 @@ fn contains_ascii_ci(haystack: str, needle: str) -> bool {
     }
     let max_start = haystack.len() - needle.len()
     for i in 0..=max_start {
-        let matched: bool = true
-        for j in 0..needle.len() {
+        let matched = for j in 0..needle.len() {
             if lower_ascii_byte(haystack.byte(i + j)) != lower_ascii_byte(needle.byte(j)) {
-                matched = false
-                break
+                break false
             }
+        } else {
+            true
         }
         if matched {
             return true
@@ -137,6 +257,41 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.password = v
             s.login_error = .None
         }
+        .PasswordMaskedChanged(displayed) => {
+            s.password = apply_masked_password_edit(s.password, displayed)
+            s.login_error = .None
+        }
+        .ToggleShowPassword => {
+            s.show_password = !s.show_password
+        }
+        .RequestPaste(target) => {
+            actions.push(Action.ReadClipboard { target })
+        }
+        .ClipboardPasted(target, raw) => {
+            let clean = sanitize_single_line_paste(raw)
+            if !clean.is_empty() {
+                match target {
+                    .Homeserver => {
+                        s.homeserver.push(clean)
+                        s.login_error = .None
+                    }
+                    .Username => {
+                        s.username.push(clean)
+                        s.login_error = .None
+                    }
+                    .Password => {
+                        s.password.push(clean)
+                        s.login_error = .None
+                    }
+                    .RoomFilter => {
+                        s.room_filter.push(clean)
+                    }
+                    .Composer => {
+                        s.composer.push(clean)
+                    }
+                }
+            }
+        }
         .SubmitLogin => {
             let hs = s.homeserver.trim()
             let user = s.username.trim()
@@ -157,7 +312,9 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.login_error = .None
             s.status_error = .None
             s.password = ""
+            s.show_password = false
             s.client = matrix_core.new_client_state(sess.user_id)
+            s.loading_history_rooms = Set.new()
             s.session = .Some(sess.clone())
             s.screen = Screen.Chat
             actions.push(Action.Sync { session: sess, since: .None })
@@ -175,7 +332,9 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     if s.selected_room.is_none() {
                         let ordered = matrix_core.sorted_room_ids(s.client)
                         if !ordered.is_empty() {
-                            s.selected_room = .Some(ordered[0].clone())
+                            let first_rid = ordered[0].clone()
+                            s.selected_room = .Some(first_rid.clone())
+                            maybe_queue_history(mut s, first_rid, false, mut actions)
                         }
                     }
                 }
@@ -199,9 +358,28 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                 .None => ()
             }
         }
+        .HistoryLoaded(room_id, raw_json) => {
+            let _ = s.loading_history_rooms.remove(room_id)
+            let res = try { matrix_core.apply_messages_json(mut s.client, room_id, raw_json)? }
+            match res {
+                .Ok(_) => s.status_error = .None
+                .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
+            }
+        }
+        .HistoryFailed(room_id, err) => {
+            let _ = s.loading_history_rooms.remove(room_id)
+            s.status_error = .Some("History failed: $err")
+        }
+        .LoadOlderMessages => {
+            match s.selected_room {
+                .Some(rid) => maybe_queue_history(mut s, rid.clone(), true, mut actions)
+                .None => ()
+            }
+        }
         .SelectRoom(room_id) => {
             s.selected_room = .Some(room_id.clone())
             s.compose_mode = .Normal
+            maybe_queue_history(mut s, room_id.clone(), false, mut actions)
             match s.session {
                 .Some(sess) => {
                     match s.client.rooms.get_view(room_id) {

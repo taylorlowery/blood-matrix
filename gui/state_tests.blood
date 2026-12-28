@@ -119,11 +119,23 @@ test "SyncApplied updates rooms, auto-selects latest room, and schedules next sy
     assert filtered.len() == 1
     assert filtered[0] == "!gen:example.org"
 
-    assert acts.len() >= 1
-    match acts[0] {
-        .Sync { since, .. } => assert since == .Some("s1")
-        _ => assert false
+    let saw_sync = false
+    let saw_hist = false
+    for act in acts {
+        match act {
+            .Sync { since, .. } => {
+                assert since == .Some("s1")
+                saw_sync = true
+            }
+            .FetchHistory { room_id, .. } => {
+                assert room_id == "!dm:example.org"
+                saw_hist = true
+            }
+            _ => ()
+        }
     }
+    assert saw_sync
+    assert saw_hist
 }
 
 test "composer supports plain send, reply, and edit flows" {
@@ -197,6 +209,89 @@ test "ToggleReaction and RedactMessage emit corresponding actions" {
         .RedactEvent { room_id, event_id, .. } => {
             assert room_id == "!gen:example.org"
             assert event_id == r"$g1"
+        }
+        _ => assert false
+    }
+}
+
+test "mask_password emits one bullet per character and hides plaintext" {
+    assert mask_password("") == ""
+    let m = mask_password("hunter2")
+    assert !m.contains("h")
+    assert !m.contains("2")
+    assert m == "•••••••"
+}
+
+test "apply_masked_password_edit handles typing, paste, backspace, and replace" {
+    // Typing one character at end
+    assert apply_masked_password_edit("ab", "••c") == "abc"
+    // Pasting multiple characters at end or into empty field
+    assert apply_masked_password_edit("ab", "••xyz") == "abxyz"
+    assert apply_masked_password_edit("", "secret!") == "secret!"
+    // Backspace from end
+    assert apply_masked_password_edit("abc", "••") == "ab"
+    // Select-all + delete
+    assert apply_masked_password_edit("abc", "") == ""
+    // Select-all + type/paste
+    assert apply_masked_password_edit("abc", "new") == "new"
+}
+
+test "RequestPaste and ClipboardPasted route cleaned text to each field and toggle show_password" {
+    let s = initial_state()
+    assert !s.show_password
+    let _ = reduce(mut s, .ToggleShowPassword)
+    assert s.show_password
+
+    let a1 = reduce(mut s, .RequestPaste(.Password))
+    assert a1.len() == 1
+    match a1[0] {
+        .ReadClipboard { target } => assert target == PasteTarget.Password
+        _ => assert false
+    }
+
+    let _ = reduce(mut s, .ClipboardPasted(.Password, "my_secret\n"))
+    assert s.password == "my_secret"
+
+    let _ = reduce(mut s, .ClipboardPasted(.Homeserver, "matrix.org\r\n"))
+    assert s.homeserver == "matrix.org"
+
+    let _ = reduce(mut s, .ClipboardPasted(.Composer, "hi "))
+    let _ = reduce(mut s, .ClipboardPasted(.Composer, "there\n"))
+    assert s.composer == "hi there"
+}
+
+test "selecting a room triggers history fetch once and LoadOlderMessages paginates" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let a1 = reduce(mut s, .SelectRoom("!gen:example.org"))
+
+    let saw_fetch = false
+    for act in a1 {
+        match act {
+            .FetchHistory { room_id, .. } => {
+                assert room_id == "!gen:example.org"
+                saw_fetch = true
+            }
+            _ => ()
+        }
+    }
+    assert saw_fetch
+    assert s.loading_history_rooms.contains("!gen:example.org")
+
+    let page = r#"{"start":"s1","end":"s0","chunk":[{"event_id":"$old1","type":"m.room.message","sender":"@bob:example.org","origin_server_ts":50,"content":{"msgtype":"m.text","body":"older msg"}}]}"#
+    let _ = reduce(mut s, .HistoryLoaded("!gen:example.org", page))
+    assert !s.loading_history_rooms.contains("!gen:example.org")
+    let room = s.client.rooms.get("!gen:example.org")?
+    assert room.history_loaded
+    assert room.timeline[0].event_id == r"$old1"
+
+    let a2 = reduce(mut s, .LoadOlderMessages)
+    assert a2.len() == 1
+    match a2[0] {
+        .FetchHistory { room_id, from_token, .. } => {
+            assert room_id == "!gen:example.org"
+            assert from_token == .Some("s0")
         }
         _ => assert false
     }

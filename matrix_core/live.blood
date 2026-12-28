@@ -92,3 +92,13 @@ pub fn live_send_read_receipt(session: Session, room_id: str, event_id: str) -> 
         }
     }
 }
+
+pub fn live_fetch_room_messages(session: Session, room_id: str, from_token: Option<str>, limit: u64) -> Result<str, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { fetch_room_messages(session, room_id, from_token, limit)? }
+        match res {
+            .Ok(body) => .Ok(body)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
