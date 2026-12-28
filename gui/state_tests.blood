@@ -89,14 +89,16 @@ test "valid login submit emits Login action and LoginSucceeded switches to chat"
     assert !s.logging_in
     assert s.login_error.is_none()
     assert s.password == ""
-    assert post_acts.len() == 3
+    assert post_acts.len() == 4
     let saw_save = false
     let saw_crypto = false
+    let saw_profile = false
     let saw_sync = false
     for pa in post_acts {
         match pa {
             .SaveSession { .. } => saw_save = true
             .InitCrypto { .. } => saw_crypto = true
+            .FetchProfile { .. } => saw_profile = true
             .Sync { since, .. } => {
                 assert since.is_none()
                 saw_sync = true
@@ -106,6 +108,7 @@ test "valid login submit emits Login action and LoginSucceeded switches to chat"
     }
     assert saw_save
     assert saw_crypto
+    assert saw_profile
     assert saw_sync
 }
 
@@ -587,4 +590,66 @@ test "SelectRoom enables scroll-to-bottom and queues FetchMedia once for m.image
     let _ = reduce(mut s, .MediaUploaded("mxc://example.org/cat123", 200.0, 150.0, ui.ImageId.none()))
     assert s.media_images.get_view("mxc://example.org/cat123").is_some()
     assert s.scroll_timeline_to_bottom
+}
+
+test "Settings tabs, devices fetch, preferences round-trip, and avatar queueing" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+
+    let a_open = reduce(mut s, .OpenSettings(.Security))
+    assert s.show_settings
+    assert s.settings_tab == SettingsTab.Security
+    let saw_devs = false
+    for a in a_open {
+        match a {
+            .FetchDevices { .. } => saw_devs = true
+            _ => ()
+        }
+    }
+    assert saw_devs
+
+    let p = UserPrefs {
+        show_timestamps: false
+        use_24h_time: true
+        show_read_receipts: false
+        show_typing_indicators: true
+        compact_mode: true
+    }
+    let decoded = decode_prefs(encode_prefs(p))
+    assert decoded == p
+
+    let a_pref = reduce(mut s, .Toggle24hTime)
+    assert s.prefs.use_24h_time
+    let saw_save = false
+    for a in a_pref {
+        match a {
+            .SavePrefs { prefs_json } => {
+                assert prefs_json.contains("\"use_24h_time\":true")
+                saw_save = true
+            }
+            _ => ()
+        }
+    }
+    assert saw_save
+
+    let _ = reduce(mut s, .CloseSettings)
+    assert !s.show_settings
+
+    // Room avatar triggers 64x64 FetchMedia action
+    let av_sync = r#"{"next_batch":"s2","rooms":{"join":{"!av:example.org":{"state":{"events":[{"type":"m.room.name","content":{"name":"AvRoom"}},{"type":"m.room.avatar","content":{"url":"mxc://example.org/rav1"}}]},"timeline":{"events":[]}}}}}"#
+    let a_av = reduce(mut s, .SyncApplied(av_sync))
+    let saw_av = false
+    for a in a_av {
+        match a {
+            .FetchMedia { mxc_url, max_w, max_h, .. } => {
+                if mxc_url == "mxc://example.org/rav1" {
+                    assert max_w == 64u32
+                    assert max_h == 64u32
+                    saw_av = true
+                }
+            }
+            _ => ()
+        }
+    }
+    assert saw_av
 }

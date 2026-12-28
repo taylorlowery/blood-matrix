@@ -63,3 +63,23 @@ test "store round-trips arbitrary kv_state entries" {
         assert store_load_kv("backup_version")? == .Some("43")
     }
 }
+
+test "live_store_save_kv and live_store_load_kv persist to sqlite file" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bm_kv_test_")?
+        defer std.r#test.TempDir.close(move dir)?
+        let db = std.path.join(dir.path(), "state.db")
+        match live_store_load_kv(db, "user_prefs") {
+            .Ok(opt) => assert opt.is_none()
+            .Err(_) => assert false
+        }
+        match live_store_save_kv(db, "user_prefs", r#"{"compact_mode":true}"#) {
+            .Ok(_) => ()
+            .Err(_) => assert false
+        }
+        match live_store_load_kv(db, "user_prefs") {
+            .Ok(opt) => assert opt == .Some(r#"{"compact_mode":true}"#)
+            .Err(_) => assert false
+        }
+    }
+}

@@ -20,12 +20,14 @@ fn apply_account_data(mut st: ClientState, root: std.json.Cursor) fails { Matrix
             let content_opt = ev.opt_field("content") ?? .None
             let .Some(content_cur) = content_opt else { continue }
             let next_direct: Set<str> = Set.new()
+            let next_partners: Map<str, str> = Map.new()
             let fc = content_cur
             loop {
                 let fld = try { fc.next_field()? } catch {
                     std.json.Bad { .. } => break
                 }
                 let .Some(f) = fld else { break }
+                let partner_uid = f.key_str() ?? ""
                 let arr = f.value
                 loop {
                     let elem = try { arr.next_elem()? } catch {
@@ -35,10 +37,14 @@ fn apply_account_data(mut st: ClientState, root: std.json.Cursor) fails { Matrix
                     let rid = try { rid_cur.as_str()? } catch {
                         std.json.Bad { .. } => continue
                     }
-                    let _ = next_direct.insert(rid)
+                    let _ = next_direct.insert(rid.clone())
+                    if !partner_uid.is_empty() {
+                        next_partners.insert(rid, partner_uid.clone())
+                    }
                 }
             }
             st.direct_room_ids = move next_direct
+            st.direct_room_partners = move next_partners
         }
     }
 }
@@ -48,7 +54,18 @@ fn is_state_event_type(kind: str) -> bool {
     kind == "m.room.topic" ||
     kind == "m.room.canonical_alias" ||
     kind == "m.room.encryption" ||
+    kind == "m.room.avatar" ||
     kind == "m.room.member"
+}
+
+fn remove_member_id(mut members: Vec<str>, uid: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in members {
+        if m != uid {
+            out.push(m.clone())
+        }
+    }
+    move out
 }
 
 fn apply_state_event(mut room: RoomState, ev: std.json.Cursor) {
@@ -66,11 +83,30 @@ fn apply_state_event(mut room: RoomState, ev: std.json.Cursor) {
         }
     } else if kind == "m.room.encryption" {
         room.is_encrypted = true
+    } else if kind == "m.room.avatar" {
+        let av = content.str_or("url", "") ?? ""
+        if !av.is_empty() {
+            room.avatar_url = av
+        }
     } else if kind == "m.room.member" {
         let state_key = ev.str_or("state_key", "") ?? ""
         let dname = content.str_or("displayname", "") ?? ""
-        if !state_key.is_empty() && !dname.is_empty() {
-            room.member_names.insert(state_key, dname)
+        let av = content.str_or("avatar_url", "") ?? ""
+        let membership = content.str_or("membership", "") ?? ""
+        if !state_key.is_empty() {
+            if !dname.is_empty() {
+                room.member_names.insert(state_key.clone(), dname)
+            }
+            if !av.is_empty() {
+                room.member_avatars.insert(state_key.clone(), av)
+            }
+            if membership == "join" || membership == "invite" {
+                if !room.joined_members.contains(state_key) {
+                    room.joined_members.push(state_key)
+                }
+            } else if membership == "leave" || membership == "ban" {
+                room.joined_members = remove_member_id(mut room.joined_members, state_key)
+            }
         }
     }
 }
@@ -517,7 +553,7 @@ pub fn apply_sync_json(mut st: ClientState, raw_json: str) fails { MatrixError }
         .None => ()
     }
 
-    // Reconcile m.direct flags on all joined rooms (m.direct may arrive after or with rooms.join).
+    // Reconcile m.direct flags, DM partner metadata, and fallback group titles.
     let keys_vec: Vec<str> = []
     for k in st.rooms.keys_view() {
         keys_vec.push(k.clone())
@@ -525,6 +561,45 @@ pub fn apply_sync_json(mut st: ClientState, raw_json: str) fails { MatrixError }
     for room_id in keys_vec {
         let .Some(room) = st.rooms.remove(room_id) else { continue }
         room.is_direct = st.direct_room_ids.contains(room_id)
+        let partner = match st.direct_room_partners.get_view(room_id) {
+            .Some(p) => p.to_owned()
+            .None => {
+                let found = ""
+                for m in room.joined_members {
+                    if m != st.user_id {
+                        found = m.clone()
+                        break
+                    }
+                }
+                found
+            }
+        }
+        if !partner.is_empty() {
+            room.dm_partner_id = partner.clone()
+            room.dm_partner_name = match room.member_names.get_view(partner) {
+                .Some(n) => if !n.is_empty() { n.to_owned() } else { partner.clone() }
+                .None => partner.clone()
+            }
+            room.dm_partner_avatar = match room.member_avatars.get_view(partner) {
+                .Some(a) => a.to_owned()
+                .None => ""
+            }
+        }
+        if room.name.is_empty() && room.canonical_alias.is_empty() && room.hero_names.is_empty() && !room.is_direct {
+            let group_names: Vec<str> = []
+            for m in room.joined_members {
+                if m != st.user_id && group_names.len() < 3 {
+                    let lbl = match room.member_names.get_view(m) {
+                        .Some(n) => if !n.is_empty() { n.to_owned() } else { m.clone() }
+                        .None => m.clone()
+                    }
+                    group_names.push(lbl)
+                }
+            }
+            if !group_names.is_empty() {
+                room.hero_names = move group_names
+            }
+        }
         st.rooms.insert(room_id.clone(), move room)
     }
 }

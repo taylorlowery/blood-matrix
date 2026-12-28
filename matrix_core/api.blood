@@ -424,6 +424,56 @@ pub fn download_media(session: Session, mxc_url: str) -> Vec<u8> needs { http.Ca
     resp2.bytes().to_vec()
 }
 
+pub fn fetch_profile(session: Session, user_id: str) -> UserProfile needs { http.Call } fails { MatrixError } {
+    let u_enc = url_encode_segment(user_id)
+    let body = execute_raw_request(session, "GET", "/_matrix/client/v3/profile/$u_enc", "")?
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    UserProfile {
+        displayname: cur.str_or("displayname", "") ?? ""
+        avatar_url: cur.str_or("avatar_url", "") ?? ""
+    }
+}
+
+pub fn set_displayname(session: Session, displayname: str) needs { http.Call } fails { MatrixError } {
+    let u_enc = url_encode_segment(session.user_id)
+    let ed = std.json.encode(displayname)
+    let _ = execute_raw_request(session, "PUT", "/_matrix/client/v3/profile/$u_enc/displayname", "{\"displayname\":$ed}")?
+}
+
+pub fn fetch_devices(session: Session) -> Vec<DeviceInfo> needs { http.Call } fails { MatrixError } {
+    let body = execute_raw_request(session, "GET", "/_matrix/client/v3/devices", "")?
+    let bytes = std.bytes.of_str(body)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let out: Vec<DeviceInfo> = []
+    match cur.opt_field("devices") ?? .None {
+        .Some(arr_in) => {
+            let arr = arr_in
+            loop {
+                let el = arr.next_elem() ?? .None
+                let .Some(d) = el else { break }
+                let did = d.str_or("device_id", "") ?? ""
+                if !did.is_empty() {
+                    out.push(DeviceInfo {
+                        device_id: did
+                        display_name: d.str_or("display_name", "") ?? ""
+                        last_seen_ip: d.str_or("last_seen_ip", "") ?? ""
+                        last_seen_ts: d.i64_or("last_seen_ts", 0) ?? 0
+                    })
+                }
+            }
+        }
+        .None => ()
+    }
+    move out
+}
+
+pub fn rename_device(session: Session, device_id: str, display_name: str) needs { http.Call } fails { MatrixError } {
+    let d_enc = url_encode_segment(device_id)
+    let en = std.json.encode(display_name)
+    let _ = execute_raw_request(session, "PUT", "/_matrix/client/v3/devices/$d_enc", "{\"display_name\":$en}")?
+}
+
 pub fn fetch_backup_keys_only(session: Session) -> BackupKeysDownload needs { http.Call } fails { MatrixError } {
     let ver_body = execute_raw_request(session, "GET", "/_matrix/client/v3/room_keys/version", "")?
     let vb = std.bytes.of_str(ver_body)

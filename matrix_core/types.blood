@@ -18,6 +18,20 @@ pub struct Session {
 }
 
 @derive(Eq, Show)
+pub struct UserProfile {
+    pub displayname: str = ""
+    pub avatar_url: str = ""
+}
+
+@derive(Eq, Show)
+pub struct DeviceInfo {
+    pub device_id: str
+    pub display_name: str = ""
+    pub last_seen_ip: str = ""
+    pub last_seen_ts: i64 = 0
+}
+
+@derive(Eq, Show)
 pub struct BackupKeysDownload {
     pub version: str
     pub room_keys_json: str
@@ -63,7 +77,13 @@ pub struct RoomState {
     pub name: str = ""
     pub canonical_alias: str = ""
     pub hero_names: Vec<str> = []
+    pub avatar_url: str = ""
     pub member_names: Map<str, str> = Map.new()
+    pub member_avatars: Map<str, str> = Map.new()
+    pub joined_members: Vec<str> = []
+    pub dm_partner_id: str = ""
+    pub dm_partner_name: str = ""
+    pub dm_partner_avatar: str = ""
     pub topic: str = ""
     pub is_direct: bool = false
     pub is_encrypted: bool = false
@@ -86,6 +106,7 @@ pub struct ClientState {
     pub user_id: str = ""
     pub next_batch: Option<str> = .None
     pub direct_room_ids: Set<str> = Set.new()
+    pub direct_room_partners: Map<str, str> = Map.new()
     pub rooms: Map<str, RoomState> = Map.new()
 }
 
@@ -94,6 +115,7 @@ pub fn new_client_state(user_id: str) -> ClientState {
         user_id: user_id.clone()
         next_batch: .None
         direct_room_ids: Set.new()
+        direct_room_partners: Map.new()
         rooms: Map.new()
     }
 }
@@ -105,8 +127,31 @@ pub fn room_display_name(room: RoomState) -> str {
         room.canonical_alias.clone()
     } else if !room.hero_names.is_empty() {
         std.text.join(room.hero_names, ", ")
+    } else if !room.dm_partner_name.is_empty() {
+        room.dm_partner_name.clone()
     } else {
         room.room_id.clone()
+    }
+}
+
+pub fn room_effective_avatar(room: RoomState) -> str {
+    if !room.avatar_url.is_empty() {
+        room.avatar_url.clone()
+    } else {
+        room.dm_partner_avatar.clone()
+    }
+}
+
+pub fn sender_display_name(room: RoomState, user_id: str) -> str {
+    match room.member_names.get_view(user_id) {
+        .Some(n) => {
+            if !n.is_empty() {
+                n.to_owned()
+            } else {
+                user_id.clone()
+            }
+        }
+        .None => user_id.clone()
     }
 }
 

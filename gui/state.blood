@@ -12,8 +12,47 @@ pub enum PasteTarget {
     Username
     Password
     RecoveryKey
+    DisplayName
+    DeviceName
     RoomFilter
     Composer
+}
+
+@derive(Copy, Eq)
+pub enum SettingsTab {
+    General
+    Security
+    Preferences
+}
+
+@derive(Copy, Eq)
+pub struct UserPrefs {
+    pub show_timestamps: bool = true
+    pub use_24h_time: bool = false
+    pub show_read_receipts: bool = true
+    pub show_typing_indicators: bool = true
+    pub compact_mode: bool = false
+}
+
+pub fn encode_prefs(p: UserPrefs) -> str {
+    let ts = if p.show_timestamps { "true" } else { "false" }
+    let h24 = if p.use_24h_time { "true" } else { "false" }
+    let rr = if p.show_read_receipts { "true" } else { "false" }
+    let ty = if p.show_typing_indicators { "true" } else { "false" }
+    let cm = if p.compact_mode { "true" } else { "false" }
+    "{\"show_timestamps\":$ts,\"use_24h_time\":$h24,\"show_read_receipts\":$rr,\"show_typing_indicators\":$ty,\"compact_mode\":$cm}"
+}
+
+pub fn decode_prefs(raw: str) -> UserPrefs {
+    let b = std.bytes.of_str(raw)
+    let c = std.json.Cursor.new(b.view_of())
+    UserPrefs {
+        show_timestamps: c.bool_or("show_timestamps", true) ?? true
+        use_24h_time: c.bool_or("use_24h_time", false) ?? false
+        show_read_receipts: c.bool_or("show_read_receipts", true) ?? true
+        show_typing_indicators: c.bool_or("show_typing_indicators", true) ?? true
+        compact_mode: c.bool_or("compact_mode", false) ?? false
+    }
 }
 
 @derive(Eq)
@@ -79,6 +118,26 @@ pub enum Msg {
     DismissVerification
     VerificationUpdated(VerifyPoll)
     VerificationFailed(str)
+    OpenSettings(SettingsTab)
+    CloseSettings
+    SelectSettingsTab(SettingsTab)
+    ProfileLoaded(matrix_core.UserProfile)
+    DisplayNameInputChanged(str)
+    SubmitDisplayName
+    DisplayNameSaved(str)
+    ProfileError(str)
+    RefreshDevices
+    DevicesLoaded(Vec<matrix_core.DeviceInfo>)
+    DevicesFailed(str)
+    DeviceNameInputChanged(str)
+    SubmitDeviceName
+    DeviceNameSaved(str)
+    PrefsLoaded(UserPrefs)
+    ToggleTimestamps
+    Toggle24hTime
+    ToggleReadReceipts
+    ToggleTypingIndicators
+    ToggleCompactMode
     RequestPaste(PasteTarget)
     ClipboardPasted(PasteTarget, str)
     SubmitLogin
@@ -121,7 +180,12 @@ pub enum Action {
     ConfirmVerification { session: matrix_core.Session, flow_id: str }
     CancelVerification { session: matrix_core.Session, flow_id: str }
     DecryptEvents { events: Vec<EncryptedEventRef> }
-    FetchMedia { session: matrix_core.Session, mxc_url: str, file_json: str }
+    FetchMedia { session: matrix_core.Session, mxc_url: str, file_json: str, max_w: u32, max_h: u32 }
+    FetchProfile { session: matrix_core.Session }
+    SaveDisplayName { session: matrix_core.Session, displayname: str }
+    FetchDevices { session: matrix_core.Session }
+    RenameDevice { session: matrix_core.Session, device_id: str, display_name: str }
+    SavePrefs { prefs_json: str }
     Login { homeserver: str, username: str, password: str }
     Sync { session: matrix_core.Session, since: Option<str> }
     FetchHistory { session: matrix_core.Session, room_id: str, from_token: Option<str> }
@@ -142,6 +206,20 @@ pub struct AppState {
     pub show_password: bool = false
     pub crypto_ready: bool = false
     pub show_backup_panel: bool = false
+    pub show_settings: bool = false
+    pub settings_tab: SettingsTab = .General
+    pub self_profile: matrix_core.UserProfile = matrix_core.UserProfile {}
+    pub displayname_input: str = ""
+    pub saving_profile: bool = false
+    pub profile_status: Option<str> = .None
+    pub profile_error: Option<str> = .None
+    pub devices: Vec<matrix_core.DeviceInfo> = []
+    pub loading_devices: bool = false
+    pub devices_error: Option<str> = .None
+    pub device_name_input: str = ""
+    pub saving_device_name: bool = false
+    pub prefs: UserPrefs = UserPrefs {}
+    pub formatted_times: Map<i64, str> = Map.new()
     pub recovery_key: str = ""
     pub show_recovery_key: bool = false
     pub unlocking_backup: bool = false
@@ -322,30 +400,82 @@ fn maybe_queue_decrypt_selected(s: AppState, mut actions: Vec<Action>) {
     }
 }
 
-fn maybe_queue_media_for_selected(mut s: AppState, mut actions: Vec<Action>) {
+fn maybe_queue_media_url(
+    mut s: AppState,
+    mxc_url: str,
+    file_json: str,
+    max_w: u32,
+    max_h: u32,
+    mut actions: Vec<Action>,
+) {
     let .Some(sess) = s.session else { return }
+    if mxc_url.is_empty() {
+        return
+    }
+    if s.media_images.get_view(mxc_url).is_some() || s.loading_media_urls.contains(mxc_url) || s.failed_media_urls.contains(mxc_url) {
+        return
+    }
+    let _ = s.loading_media_urls.insert(mxc_url.clone())
+    actions.push(Action.FetchMedia {
+        session: sess.clone()
+        mxc_url: mxc_url.clone()
+        file_json: file_json.clone()
+        max_w
+        max_h
+    })
+}
+
+fn maybe_queue_media_for_selected(mut s: AppState, mut actions: Vec<Action>) {
     let .Some(rid) = s.selected_room else { return }
     let .Some(room) = s.client.rooms.get_view(rid) else { return }
     let to_fetch: Vec<(str, str)> = []
     for ev in room.timeline {
         if !ev.redacted && !ev.encrypted && (ev.msgtype == "m.image" || ev.msgtype == "m.sticker") && !ev.media_url.is_empty() {
-            let url = ev.media_url.clone()
-            let already_loaded = s.media_images.get_view(url).is_some()
-            if !already_loaded && !s.loading_media_urls.contains(url) && !s.failed_media_urls.contains(url) {
-                to_fetch.push((url, ev.media_file_json.clone()))
-            }
+            to_fetch.push((ev.media_url.clone(), ev.media_file_json.clone()))
         }
     }
     for pair in to_fetch {
         let (url, fjson) = pair
-        if !s.loading_media_urls.contains(url) {
-            let _ = s.loading_media_urls.insert(url.clone())
-            actions.push(Action.FetchMedia {
-                session: sess.clone()
-                mxc_url: url.clone()
-                file_json: fjson.clone()
-            })
+        maybe_queue_media_url(mut s, url.clone(), fjson.clone(), 460u32, 340u32, mut actions)
+    }
+}
+
+fn maybe_queue_avatars(mut s: AppState, mut actions: Vec<Action>) {
+    let urls: Vec<str> = []
+    if !s.self_profile.avatar_url.is_empty() {
+        urls.push(s.self_profile.avatar_url.clone())
+    }
+    for k in s.client.rooms.keys_view() {
+        match s.client.rooms.get_view(k) {
+            .Some(room) => {
+                let rav = matrix_core.room_effective_avatar(room)
+                if !rav.is_empty() {
+                    urls.push(rav)
+                }
+            }
+            .None => ()
         }
+    }
+    match s.selected_room {
+        .Some(rid) => match s.client.rooms.get_view(rid) {
+            .Some(room) => {
+                for ev in room.timeline {
+                    match room.member_avatars.get_view(ev.sender) {
+                        .Some(av) => {
+                            if !av.is_empty() {
+                                urls.push(av.to_owned())
+                            }
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            .None => ()
+        }
+        .None => ()
+    }
+    for u in urls {
+        maybe_queue_media_url(mut s, u.clone(), "", 64u32, 64u32, mut actions)
     }
 }
 
@@ -580,6 +710,157 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         .VerificationFailed(err) => {
             s.verify_error = .Some(err)
         }
+        .OpenSettings(tab) => {
+            s.show_settings = true
+            s.settings_tab = tab
+            if tab == .Security && s.devices.is_empty() && !s.loading_devices {
+                match s.session {
+                    .Some(sess) => {
+                        s.loading_devices = true
+                        s.devices_error = .None
+                        actions.push(Action.FetchDevices { session: sess.clone() })
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .CloseSettings => {
+            s.show_settings = false
+        }
+        .SelectSettingsTab(tab) => {
+            s.settings_tab = tab
+            if tab == .Security && s.devices.is_empty() && !s.loading_devices {
+                match s.session {
+                    .Some(sess) => {
+                        s.loading_devices = true
+                        s.devices_error = .None
+                        actions.push(Action.FetchDevices { session: sess.clone() })
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .ProfileLoaded(prof) => {
+            if s.displayname_input.is_empty() {
+                s.displayname_input = prof.displayname.clone()
+            }
+            s.self_profile = prof
+            maybe_queue_avatars(mut s, mut actions)
+        }
+        .DisplayNameInputChanged(v) => {
+            s.displayname_input = v
+            s.profile_status = .None
+            s.profile_error = .None
+        }
+        .SubmitDisplayName => {
+            let dn = s.displayname_input.trim()
+            if !s.saving_profile {
+                match s.session {
+                    .Some(sess) => {
+                        s.saving_profile = true
+                        s.profile_status = .None
+                        s.profile_error = .None
+                        actions.push(Action.SaveDisplayName {
+                            session: sess.clone()
+                            displayname: dn.clone()
+                        })
+                    }
+                    .None => s.profile_error = .Some("Sign in first.")
+                }
+            }
+        }
+        .DisplayNameSaved(dn) => {
+            s.saving_profile = false
+            s.self_profile.displayname = dn
+            s.profile_status = .Some("Display name updated")
+            s.profile_error = .None
+        }
+        .ProfileError(err) => {
+            s.saving_profile = false
+            s.profile_error = .Some(err)
+        }
+        .RefreshDevices => {
+            if !s.loading_devices {
+                match s.session {
+                    .Some(sess) => {
+                        s.loading_devices = true
+                        s.devices_error = .None
+                        actions.push(Action.FetchDevices { session: sess.clone() })
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .DevicesLoaded(devs) => {
+            s.loading_devices = false
+            s.devices_error = .None
+            s.devices = devs
+        }
+        .DevicesFailed(err) => {
+            s.loading_devices = false
+            s.devices_error = .Some(err)
+        }
+        .DeviceNameInputChanged(v) => {
+            s.device_name_input = v
+        }
+        .SubmitDeviceName => {
+            let dn = s.device_name_input.trim()
+            if !dn.is_empty() && !s.saving_device_name {
+                match s.session {
+                    .Some(sess) => {
+                        s.saving_device_name = true
+                        s.devices_error = .None
+                        actions.push(Action.RenameDevice {
+                            session: sess.clone()
+                            device_id: sess.device_id.clone()
+                            display_name: dn.clone()
+                        })
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .DeviceNameSaved(dn) => {
+            s.saving_device_name = false
+            s.device_name_input = ""
+            match s.session {
+                .Some(sess) => {
+                    for i in 0..s.devices.len() {
+                        if s.devices[i].device_id == sess.device_id {
+                            let d = s.devices[i].clone()
+                            d.display_name = dn.clone()
+                            s.devices[i] = move d
+                        }
+                    }
+                }
+                .None => ()
+            }
+        }
+        .PrefsLoaded(p) => {
+            s.prefs = p
+            s.formatted_times = Map.new()
+        }
+        .ToggleTimestamps => {
+            s.prefs.show_timestamps = !s.prefs.show_timestamps
+            actions.push(Action.SavePrefs { prefs_json: encode_prefs(s.prefs) })
+        }
+        .Toggle24hTime => {
+            s.prefs.use_24h_time = !s.prefs.use_24h_time
+            s.formatted_times = Map.new()
+            actions.push(Action.SavePrefs { prefs_json: encode_prefs(s.prefs) })
+        }
+        .ToggleReadReceipts => {
+            s.prefs.show_read_receipts = !s.prefs.show_read_receipts
+            actions.push(Action.SavePrefs { prefs_json: encode_prefs(s.prefs) })
+        }
+        .ToggleTypingIndicators => {
+            s.prefs.show_typing_indicators = !s.prefs.show_typing_indicators
+            actions.push(Action.SavePrefs { prefs_json: encode_prefs(s.prefs) })
+        }
+        .ToggleCompactMode => {
+            s.prefs.compact_mode = !s.prefs.compact_mode
+            actions.push(Action.SavePrefs { prefs_json: encode_prefs(s.prefs) })
+        }
         .RequestPaste(target) => {
             actions.push(Action.ReadClipboard { target })
         }
@@ -602,6 +883,13 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     .RecoveryKey => {
                         s.recovery_key.push(clean)
                         s.backup_error = .None
+                    }
+                    .DisplayName => {
+                        s.displayname_input.push(clean)
+                        s.profile_error = .None
+                    }
+                    .DeviceName => {
+                        s.device_name_input.push(clean)
                     }
                     .RoomFilter => {
                         s.room_filter.push(clean)
@@ -636,6 +924,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     s.screen = Screen.Chat
                     s.status_error = .None
                     actions.push(Action.InitCrypto { session: saved.session.clone() })
+                    actions.push(Action.FetchProfile { session: saved.session.clone() })
                     actions.push(Action.Sync {
                         session: saved.session
                         since: .None
@@ -663,6 +952,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.screen = Screen.Chat
             actions.push(Action.SaveSession { session: sess.clone(), next_batch: .None })
             actions.push(Action.InitCrypto { session: sess.clone() })
+            actions.push(Action.FetchProfile { session: sess.clone() })
             actions.push(Action.Sync { session: sess, since: .None })
         }
         .LoginFailed(err) => {
@@ -680,6 +970,18 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.loading_history_rooms = Set.new()
             s.crypto_ready = false
             s.show_backup_panel = false
+            s.show_settings = false
+            s.settings_tab = .General
+            s.self_profile = matrix_core.UserProfile {}
+            s.displayname_input = ""
+            s.saving_profile = false
+            s.profile_status = .None
+            s.profile_error = .None
+            s.devices = []
+            s.loading_devices = false
+            s.devices_error = .None
+            s.device_name_input = ""
+            s.saving_device_name = false
             s.recovery_key = ""
             s.backup_status = .None
             s.backup_error = .None
@@ -736,6 +1038,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     }
                     maybe_queue_decrypt_selected(s, mut actions)
                     maybe_queue_media_for_selected(mut s, mut actions)
+                    maybe_queue_avatars(mut s, mut actions)
                 }
                 .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
             }
@@ -768,6 +1071,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             match res {
                 .Ok(_) => {
                     maybe_queue_media_for_selected(mut s, mut actions)
+                    maybe_queue_avatars(mut s, mut actions)
                     if s.timeline_follow_bottom {
                         s.scroll_timeline_to_bottom = true
                     }
@@ -805,6 +1109,7 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                         }
                     }
                     maybe_queue_media_for_selected(mut s, mut actions)
+                    maybe_queue_avatars(mut s, mut actions)
                     if was_empty && s.timeline_follow_bottom {
                         s.scroll_timeline_to_bottom = true
                     }
@@ -830,6 +1135,8 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             maybe_queue_history(mut s, room_id.clone(), false, mut actions)
             maybe_queue_decrypt_selected(s, mut actions)
             maybe_queue_media_for_selected(mut s, mut actions)
+            maybe_queue_avatars(mut s, mut actions)
+            s.show_settings = false
             match s.session {
                 .Some(sess) => {
                     match s.client.rooms.get_view(room_id) {

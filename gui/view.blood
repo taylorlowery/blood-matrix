@@ -210,6 +210,36 @@ fn draw_login(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn draw_avatar(
+    mut v: ui.View<Msg>,
+    key: str,
+    media_images: Map<str, MediaImageRef>,
+    avatar_url: str,
+    label: str,
+    fallback_id: str,
+    size_pt: f32,
+    p: BloodPalette,
+) {
+    if !avatar_url.is_empty() {
+        match media_images.get_view(avatar_url) {
+            .Some(mi) => {
+                v.image(key, ui.Size { w: size_pt, h: size_pt }, mi.image)
+                return
+            }
+            .None => ()
+        }
+    }
+    ui.kit.avatar_initials(
+        mut v,
+        key,
+        room_initials(label),
+        size_pt,
+        avatar_color(fallback_id),
+        p.bone_text,
+        .Circle,
+    )
+}
+
 fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
     let p = blood_palette()
     let side_st = v.style(ui.Style {
@@ -254,166 +284,34 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
 
     v.col("sidebar", ui.Box { w: .Fixed { pt: 280.0 }, h: .Fill, gap: 10.0, style: side_st }) { mut v =>
         let subtle_st = blood_subtle_btn_style(mut v, p)
-        let danger_st = blood_danger_btn_style(mut v, p)
-        let err_st = v.style(ui.Style {
-            color: .Some(p.scarlet_text)
-            font: ui.Font { size_pt: 11.0 }
-        })
-        let backup_card_st = v.style(ui.Style {
-            bg: .Some(p.surface_elevated)
-            border: .Some(p.border_accent)
-            border_w: 1.0
-            radius: 8.0
-            pad: ui.Insets.all(8.0)
-        })
-        let verify_card_st = v.style(ui.Style {
-            bg: .Some(p.surface_elevated)
-            border: .Some(p.crimson)
-            border_w: 1.0
-            radius: 8.0
-            pad: ui.Insets.all(8.0)
-        })
-        let emoji_row_st = v.style(ui.Style {
-            bg: .Some(p.void_bg)
-            border: .Some(p.border_accent)
-            border_w: 1.0
-            radius: 6.0
-            pad: ui.Insets.xy(8.0, 4.0)
-        })
-        let emoji_txt_st = v.style(ui.Style {
-            color: .Some(p.bone_text)
-            font: ui.Font { size_pt: 13.0 }
-        })
-        let primary_st = blood_primary_btn_style(mut v, p, s.unlocking_backup)
         let verify_primary_st = blood_primary_btn_style(mut v, p, false)
 
         v.row("brand_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             v.text("app_title", "BLOOD", brand_st)
             blood_badge(mut v, "app_pill", "MATRIX", p.chip_bg, p.bone_text, p.border_accent)
         }
-        v.text("self_user", s.client.user_id, muted_st)
-        if s.device_verified {
-            blood_badge(mut v, "dev_verified", "VERIFIED", p.chip_bg, p.crimson, p.border_accent)
+        let self_label = if !s.self_profile.displayname.is_empty() {
+            s.self_profile.displayname.clone()
+        } else {
+            s.client.user_id.clone()
         }
-        match s.backup_status {
-            .Some(st_txt) => blood_badge(mut v, "backup_ok", st_txt, p.chip_bg, p.bone_text, p.border_accent)
-            .None => ()
-        }
-        match s.verification {
-            .None => {
-                v.button_styled("verify_btn", "Verify Device", verify_primary_st, .StartDeviceVerification)
+        v.row("user_bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            draw_avatar(mut v, "self_av", s.media_images, s.self_profile.avatar_url, self_label, s.client.user_id, 28.0, p)
+            v.col("user_meta", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                v.text("self_user", self_label, title_st)
             }
-            .Some(vf) => {
-                v.col("verify_card", ui.Box { gap: 6.0, style: verify_card_st }) { mut v =>
-                    blood_badge(mut v, "verify_hdr", "DEVICE VERIFICATION", p.chip_bg, p.crimson, p.border_accent)
-                    if vf.stage == "created" {
-                        v.text("verify_msg", "Waiting for Element to accept...", muted_st)
-                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
-                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
-                        }
-                    } else if vf.stage == "requested" {
-                        v.text("verify_msg", "Verify this device from Element?", muted_st)
-                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
-                            v.button_styled("verify_accept_btn", "Accept", verify_primary_st, .AcceptVerification(vf.flow_id.clone()))
-                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
-                        }
-                    } else if vf.stage == "ready" {
-                        v.text("verify_msg", "Starting emoji match...", muted_st)
-                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
-                            v.button_styled("verify_accept_btn", "Start Emoji Match", subtle_st, .AcceptVerification(vf.flow_id.clone()))
-                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
-                        }
-                    } else if vf.stage == "emojis" {
-                        v.text("verify_msg", "Match these 7 emojis in Element:", muted_st)
-                        v.col("emoji_list", ui.Box { gap: 3.0 }) { mut v =>
-                            let idx: u64 = 0
-                            for em in vf.emojis {
-                                v.row("emoji_$idx", ui.Box { align: .Center, gap: 10.0, style: emoji_row_st }) { mut v =>
-                                    match s.emoji_images.get_view(em.symbol) {
-                                        .Some(img_id) => {
-                                            v.image("ico", ui.Size { w: 24.0, h: 24.0 }, img_id)
-                                            v.text("txt", em.description, emoji_txt_st)
-                                        }
-                                        .None => {
-                                            v.text("txt", "${em.symbol}  ${em.description}", emoji_txt_st)
-                                        }
-                                    }
-                                }
-                                idx += 1
-                            }
-                        }
-                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
-                            v.button_styled("verify_confirm_btn", "They Match", verify_primary_st, .ConfirmVerification(vf.flow_id.clone()))
-                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
-                        }
-                    } else if vf.stage == "confirmed" {
-                        v.text("verify_msg", "Confirmed! Waiting for Element...", muted_st)
-                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
-                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
-                        }
-                    } else if vf.stage == "done" {
-                        let done_txt = if s.backup_status.is_some() {
-                            "Verified & keys synced"
-                        } else {
-                            "Verified! Syncing room keys..."
-                        }
-                        v.text("verify_msg", done_txt, title_st)
-                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
-                            v.button_styled("verify_dismiss_btn", "Dismiss", subtle_st, .DismissVerification)
-                        }
-                    } else if vf.stage == "cancelled" {
-                        v.text("verify_msg", "Cancelled: ${vf.cancel_reason}", err_st)
-                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
-                            v.button_styled("verify_dismiss_btn", "Dismiss", subtle_st, .DismissVerification)
-                        }
-                    } else {
-                        v.text("verify_msg", "Exchanging keys with Element...", muted_st)
-                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
-                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
-                        }
+            v.button_styled("settings_btn", "Settings", subtle_st, .OpenSettings(.General))
+        }
+        if !s.show_settings {
+            match s.verification {
+                .Some(vf) => {
+                    if vf.stage == "requested" {
+                        v.button_styled("incoming_verify_btn", "Verify request — Open Security", verify_primary_st, .OpenSettings(.Security))
                     }
                 }
-            }
-        }
-        match s.verify_error {
-            .Some(err) => v.text("verify_err", err, err_st)
-            .None => ()
-        }
-        v.button_styled("backup_btn", "Recovery Key", subtle_st, .ToggleBackupPanel)
-        if !s.show_backup_panel {
-            match s.backup_error {
-                .Some(err) => v.text("backup_err_banner", err, err_st)
                 .None => ()
             }
         }
-        if s.show_backup_panel {
-            v.col("backup_panel", ui.Box { gap: 6.0, style: backup_card_st }) { mut v =>
-                v.text("rk_lbl", "Element Recovery Key", muted_st)
-                v.row("rk_row", ui.Box { align: .Center, gap: 4.0 }) { mut v =>
-                    let rk_disp = if s.show_recovery_key { s.recovery_key.clone() } else { mask_password(s.recovery_key) }
-                    if s.show_recovery_key {
-                        v.field("rk_input", "Recovery Key", rk_disp, ui.FieldSpec { style: field_st }) { move val =>
-                            Msg.RecoveryKeyChanged(val)
-                        }
-                    } else {
-                        v.field("rk_input", "Recovery Key", rk_disp, ui.FieldSpec { style: field_st }) { move val =>
-                            Msg.RecoveryKeyMaskedChanged(val)
-                        }
-                    }
-                    attach_paste_shortcuts(mut v, .RecoveryKey)
-                    v.on_key(.Enter, ui.Mods {}, .SubmitRecoveryKey)
-                    let rk_tog = if s.show_recovery_key { "Hide" } else { "Show" }
-                    v.button_styled("rk_toggle_btn", rk_tog, subtle_st, .ToggleShowRecoveryKey)
-                }
-                match s.backup_error {
-                    .Some(err) => v.text("rk_err", err, err_st)
-                    .None => ()
-                }
-                let unlock_lbl = if s.unlocking_backup { "Unlocking..." } else { "Unlock Keys" }
-                v.button_styled("rk_submit_btn", unlock_lbl, primary_st, .SubmitRecoveryKey)
-            }
-        }
-        v.button_styled("signout_btn", "Sign Out", danger_st, .SignOut)
         v.field("room_filter", "Filter rooms", s.room_filter, ui.FieldSpec { style: field_st }) { move val =>
             Msg.FilterChanged(val)
         }
@@ -428,22 +326,15 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
             for rid in ids {
                 let .Some(room) = s.client.rooms.get_view(rid) else { continue }
                 let selected = match s.selected_room {
-                    .Some(sel) => sel == rid
+                    .Some(sel) => sel == rid && !s.show_settings
                     .None => false
                 }
                 let label = matrix_core.room_display_name(room)
+                let av_url = matrix_core.room_effective_avatar(room)
                 let badge_prefix = if room.is_direct { "DM · " } else { "# " }
                 let st = if selected { row_sel_st } else { row_st }
                 v.row("room_$rid", ui.Box { align: .Center, gap: 8.0, style: st }) { mut v =>
-                    ui.kit.avatar_initials(
-                        mut v,
-                        "av",
-                        room_initials(label),
-                        28.0,
-                        avatar_color(rid),
-                        p.bone_text,
-                        .Circle,
-                    )
+                    draw_avatar(mut v, "av", s.media_images, av_url, label, rid, 28.0, p)
                     v.col("meta", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
                         v.text("name", "$badge_prefix$label", title_st)
                     }
@@ -457,6 +348,325 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                     }
                 }
                 v.on_click(Msg.SelectRoom(rid.clone()))
+            }
+        }
+    }
+}
+
+fn draw_settings(s: AppState, mut v: ui.View<Msg>) {
+    let p = blood_palette()
+    let pane_st = v.style(ui.Style { bg: .Some(p.void_bg), pad: ui.Insets.all(20.0) })
+    let card_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.all(14.0)
+    })
+    let verify_card_st = v.style(ui.Style {
+        bg: .Some(p.surface_elevated)
+        border: .Some(p.crimson)
+        border_w: 1.0
+        radius: 8.0
+        pad: ui.Insets.all(10.0)
+    })
+    let emoji_row_st = v.style(ui.Style {
+        bg: .Some(p.void_bg)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(8.0, 4.0)
+    })
+    let title_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 18.0 }
+    })
+    let section_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 14.0 }
+    })
+    let emoji_txt_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font { size_pt: 13.0 }
+    })
+    let muted_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let err_st = v.style(ui.Style {
+        color: .Some(p.scarlet_text)
+        font: ui.Font { size_pt: 12.0 }
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(p.void_bg)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 6.0
+        color: .Some(p.bone_text)
+        caret_ink: .Some(p.crimson)
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let primary_st = blood_primary_btn_style(mut v, p, false)
+    let unlock_primary_st = blood_primary_btn_style(mut v, p, s.unlocking_backup)
+    let subtle_st = blood_subtle_btn_style(mut v, p)
+    let danger_st = blood_danger_btn_style(mut v, p)
+
+    v.col("settings_pane", ui.Box { w: .Fill, h: .Fill, gap: 14.0, style: pane_st }) { mut v =>
+        v.row("settings_hdr", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text("settings_title", "Settings", title_st)
+            v.col("hdr_spacer", ui.Box { w: .Fill }) { mut _v => () }
+            v.button_styled("settings_back_btn", "Back to Chat", subtle_st, .CloseSettings)
+        }
+        v.row("settings_tabs", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            let gen_st = if s.settings_tab == .General { primary_st } else { subtle_st }
+            let sec_st = if s.settings_tab == .Security { primary_st } else { subtle_st }
+            let prf_st = if s.settings_tab == .Preferences { primary_st } else { subtle_st }
+            v.button_styled("tab_general", "General", gen_st, .SelectSettingsTab(.General))
+            v.button_styled("tab_security", "Security & E2EE", sec_st, .SelectSettingsTab(.Security))
+            v.button_styled("tab_prefs", "Preferences", prf_st, .SelectSettingsTab(.Preferences))
+        }
+        blood_divider(mut v, "settings_div", p.crimson, 2.0)
+
+        v.scroll("settings_body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            match s.settings_tab {
+                .General => {
+                    let self_lbl = if !s.self_profile.displayname.is_empty() {
+                        s.self_profile.displayname.clone()
+                    } else {
+                        s.client.user_id.clone()
+                    }
+                    v.col("profile_card", ui.Box { gap: 10.0, style: card_st }) { mut v =>
+                        v.text("prof_hdr", "Profile", section_st)
+                        v.row("prof_row", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+                            draw_avatar(mut v, "prof_av", s.media_images, s.self_profile.avatar_url, self_lbl, s.client.user_id, 48.0, p)
+                            v.col("prof_meta", ui.Box { gap: 2.0 }) { mut v =>
+                                v.text("prof_uid", s.client.user_id, section_st)
+                                match s.session {
+                                    .Some(sess) => {
+                                        v.text("prof_hs", "Homeserver: ${sess.homeserver}", muted_st)
+                                        v.text("prof_dev", "Device ID: ${sess.device_id}", muted_st)
+                                    }
+                                    .None => ()
+                                }
+                            }
+                        }
+                        v.text("dn_lbl", "Display Name", muted_st)
+                        v.row("dn_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.field("profile_name_input", "Display Name", s.displayname_input, ui.FieldSpec { style: field_st }) { move val =>
+                                Msg.DisplayNameInputChanged(val)
+                            }
+                            attach_paste_shortcuts(mut v, .DisplayName)
+                            v.on_key(.Enter, ui.Mods {}, .SubmitDisplayName)
+                            let save_lbl = if s.saving_profile { "Saving..." } else { "Save" }
+                            v.button_styled("save_name_btn", save_lbl, primary_st, .SubmitDisplayName)
+                        }
+                        match s.profile_status {
+                            .Some(st_msg) => v.text("prof_ok", st_msg, muted_st)
+                            .None => ()
+                        }
+                        match s.profile_error {
+                            .Some(err) => v.text("prof_err", err, err_st)
+                            .None => ()
+                        }
+                    }
+
+                    v.col("account_card", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+                        v.text("acct_hdr", "Account", section_st)
+                        v.text("acct_note", "Sign out removes your saved session from this computer.", muted_st)
+                        v.row("acct_row", ui.Box { w: .Hug }) { mut v =>
+                            v.button_styled("signout_btn", "Sign Out", danger_st, .SignOut)
+                        }
+                    }
+                }
+                .Security => {
+                    v.col("verif_section", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+                        v.text("verif_sec_hdr", "Device Verification & Encryption", section_st)
+                        v.row("verif_badges", ui.Box { w: .Hug, align: .Center, gap: 8.0 }) { mut v =>
+                            if s.device_verified {
+                                blood_badge(mut v, "dev_verified", "VERIFIED", p.chip_bg, p.crimson, p.border_accent)
+                            } else {
+                                blood_badge(mut v, "dev_unverified", "UNVERIFIED", p.chip_bg, p.ash_muted, p.border_accent)
+                            }
+                            match s.backup_status {
+                                .Some(st_txt) => blood_badge(mut v, "backup_ok", st_txt, p.chip_bg, p.bone_text, p.border_accent)
+                                .None => ()
+                            }
+                        }
+                        match s.verification {
+                            .None => {
+                                v.row("verify_start_row", ui.Box { w: .Hug }) { mut v =>
+                                    v.button_styled("verify_btn", "Verify Device", primary_st, .StartDeviceVerification)
+                                }
+                            }
+                            .Some(vf) => {
+                                v.col("verify_card", ui.Box { gap: 6.0, style: verify_card_st }) { mut v =>
+                                    blood_badge(mut v, "verify_hdr", "DEVICE VERIFICATION", p.chip_bg, p.crimson, p.border_accent)
+                                    if vf.stage == "created" {
+                                        v.text("verify_msg", "Waiting for Element to accept...", muted_st)
+                                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
+                                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
+                                        }
+                                    } else if vf.stage == "requested" {
+                                        v.text("verify_msg", "Verify this device from Element?", muted_st)
+                                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
+                                            v.button_styled("verify_accept_btn", "Accept", primary_st, .AcceptVerification(vf.flow_id.clone()))
+                                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
+                                        }
+                                    } else if vf.stage == "ready" {
+                                        v.text("verify_msg", "Starting emoji match...", muted_st)
+                                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
+                                            v.button_styled("verify_accept_btn", "Start Emoji Match", subtle_st, .AcceptVerification(vf.flow_id.clone()))
+                                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
+                                        }
+                                    } else if vf.stage == "emojis" {
+                                        v.text("verify_msg", "Match these 7 emojis in Element:", muted_st)
+                                        v.col("emoji_list", ui.Box { gap: 3.0 }) { mut v =>
+                                            let idx: u64 = 0
+                                            for em in vf.emojis {
+                                                v.row("emoji_$idx", ui.Box { align: .Center, gap: 10.0, style: emoji_row_st }) { mut v =>
+                                                    match s.emoji_images.get_view(em.symbol) {
+                                                        .Some(img_id) => {
+                                                            v.image("ico", ui.Size { w: 24.0, h: 24.0 }, img_id)
+                                                            v.text("txt", em.description, emoji_txt_st)
+                                                        }
+                                                        .None => {
+                                                            v.text("txt", "${em.symbol}  ${em.description}", emoji_txt_st)
+                                                        }
+                                                    }
+                                                }
+                                                idx += 1
+                                            }
+                                        }
+                                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
+                                            v.button_styled("verify_confirm_btn", "They Match", primary_st, .ConfirmVerification(vf.flow_id.clone()))
+                                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
+                                        }
+                                    } else if vf.stage == "confirmed" {
+                                        v.text("verify_msg", "Confirmed! Waiting for Element...", muted_st)
+                                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
+                                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
+                                        }
+                                    } else if vf.stage == "done" {
+                                        let done_txt = if s.backup_status.is_some() {
+                                            "Verified & keys synced"
+                                        } else {
+                                            "Verified! Syncing room keys..."
+                                        }
+                                        v.text("verify_msg", done_txt, section_st)
+                                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
+                                            v.button_styled("verify_dismiss_btn", "Dismiss", subtle_st, .DismissVerification)
+                                        }
+                                    } else if vf.stage == "cancelled" {
+                                        v.text("verify_msg", "Cancelled: ${vf.cancel_reason}", err_st)
+                                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
+                                            v.button_styled("verify_dismiss_btn", "Dismiss", subtle_st, .DismissVerification)
+                                        }
+                                    } else {
+                                        v.text("verify_msg", "Exchanging keys with Element...", muted_st)
+                                        v.row("verify_actions", ui.Box { gap: 6.0 }) { mut v =>
+                                            v.button_styled("verify_cancel_btn", "Cancel", danger_st, .CancelVerification(vf.flow_id.clone()))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        match s.verify_error {
+                            .Some(err) => v.text("verify_err", err, err_st)
+                            .None => ()
+                        }
+                    }
+
+                    v.col("backup_section", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+                        v.text("bk_sec_hdr", "Key Backup (Fallback)", section_st)
+                        v.row("bk_tog_row", ui.Box { w: .Hug }) { mut v =>
+                            v.button_styled("backup_btn", "Recovery Key", subtle_st, .ToggleBackupPanel)
+                        }
+                        if s.show_backup_panel {
+                            v.col("backup_panel", ui.Box { gap: 6.0 }) { mut v =>
+                                v.text("rk_lbl", "Element Recovery Key", muted_st)
+                                v.row("rk_row", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                                    let rk_disp = if s.show_recovery_key { s.recovery_key.clone() } else { mask_password(s.recovery_key) }
+                                    if s.show_recovery_key {
+                                        v.field("rk_input", "Recovery Key", rk_disp, ui.FieldSpec { style: field_st }) { move val =>
+                                            Msg.RecoveryKeyChanged(val)
+                                        }
+                                    } else {
+                                        v.field("rk_input", "Recovery Key", rk_disp, ui.FieldSpec { style: field_st }) { move val =>
+                                            Msg.RecoveryKeyMaskedChanged(val)
+                                        }
+                                    }
+                                    attach_paste_shortcuts(mut v, .RecoveryKey)
+                                    v.on_key(.Enter, ui.Mods {}, .SubmitRecoveryKey)
+                                    let rk_tog = if s.show_recovery_key { "Hide" } else { "Show" }
+                                    v.button_styled("rk_toggle_btn", rk_tog, subtle_st, .ToggleShowRecoveryKey)
+                                }
+                                let unlock_lbl = if s.unlocking_backup { "Unlocking..." } else { "Unlock Keys" }
+                                v.row("rk_sub_row", ui.Box { w: .Hug }) { mut v =>
+                                    v.button_styled("rk_submit_btn", unlock_lbl, unlock_primary_st, .SubmitRecoveryKey)
+                                }
+                            }
+                        }
+                        match s.backup_error {
+                            .Some(err) => v.text("backup_err_banner", err, err_st)
+                            .None => ()
+                        }
+                    }
+
+                    v.col("devices_section", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+                        v.row("dev_hdr_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("dev_hdr", "Active Sessions", section_st)
+                            let ref_lbl = if s.loading_devices { "Loading..." } else { "Refresh" }
+                            v.button_styled("refresh_devices_btn", ref_lbl, subtle_st, .RefreshDevices)
+                        }
+                        v.row("dev_rename_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.field("device_name_input", "Rename this device", s.device_name_input, ui.FieldSpec { style: field_st }) { move val =>
+                                Msg.DeviceNameInputChanged(val)
+                            }
+                            attach_paste_shortcuts(mut v, .DeviceName)
+                            v.on_key(.Enter, ui.Mods {}, .SubmitDeviceName)
+                            let ren_lbl = if s.saving_device_name { "Saving..." } else { "Rename" }
+                            v.button_styled("save_device_name_btn", ren_lbl, subtle_st, .SubmitDeviceName)
+                        }
+                        match s.devices_error {
+                            .Some(err) => v.text("dev_err", err, err_st)
+                            .None => ()
+                        }
+                        let self_did = match s.session {
+                            .Some(sess) => sess.device_id.clone()
+                            .None => ""
+                        }
+                        for dev in s.devices {
+                            let is_this = dev.device_id == self_did
+                            let dname = if !dev.display_name.is_empty() { dev.display_name.clone() } else { dev.device_id.clone() }
+                            let label = if is_this { "$dname (this device)" } else { dname }
+                            v.row("dev_${dev.device_id}", ui.Box { align: .Center, gap: 8.0, style: emoji_row_st }) { mut v =>
+                                v.col("dmeta", ui.Box { w: .Fill, gap: 1.0 }) { mut v =>
+                                    v.text("dname", label, emoji_txt_st)
+                                    let ip_info = if !dev.last_seen_ip.is_empty() { "${dev.device_id} · ${dev.last_seen_ip}" } else { dev.device_id.clone() }
+                                    v.text("did", ip_info, muted_st)
+                                }
+                                if is_this && s.device_verified {
+                                    blood_badge(mut v, "this_ver", "VERIFIED", p.chip_bg, p.crimson, p.border_accent)
+                                }
+                            }
+                        }
+                    }
+                }
+                .Preferences => {
+                    v.col("prefs_card", ui.Box { gap: 10.0, style: card_st }) { mut v =>
+                        v.text("prefs_hdr", "Chat Preferences", section_st)
+                        let ts_lbl = if s.prefs.show_timestamps { "Message timestamps: ON" } else { "Message timestamps: OFF" }
+                        let h24_lbl = if s.prefs.use_24h_time { "24-hour clock: ON" } else { "24-hour clock: OFF" }
+                        let rr_lbl = if s.prefs.show_read_receipts { "Read receipts: ON" } else { "Read receipts: OFF" }
+                        let ty_lbl = if s.prefs.show_typing_indicators { "Typing indicators: ON" } else { "Typing indicators: OFF" }
+                        let cm_lbl = if s.prefs.compact_mode { "Compact layout: ON" } else { "Compact layout: OFF" }
+                        v.button_styled("pref_timestamps", ts_lbl, if s.prefs.show_timestamps { primary_st } else { subtle_st }, .ToggleTimestamps)
+                        v.button_styled("pref_24h", h24_lbl, if s.prefs.use_24h_time { primary_st } else { subtle_st }, .Toggle24hTime)
+                        v.button_styled("pref_receipts", rr_lbl, if s.prefs.show_read_receipts { primary_st } else { subtle_st }, .ToggleReadReceipts)
+                        v.button_styled("pref_typing", ty_lbl, if s.prefs.show_typing_indicators { primary_st } else { subtle_st }, .ToggleTypingIndicators)
+                        v.button_styled("pref_compact", cm_lbl, if s.prefs.compact_mode { primary_st } else { subtle_st }, .ToggleCompactMode)
+                    }
+                }
             }
         }
     }
@@ -521,15 +731,18 @@ fn draw_message(
     emoji_images: Map<str, ui.ImageId>,
     media_images: Map<str, MediaImageRef>,
     loading_media_urls: Set<str>,
+    prefs: UserPrefs,
+    formatted_times: Map<i64, str>,
     mut v: ui.View<Msg>,
 ) {
     let p = blood_palette()
+    let pad_y: f32 = if prefs.compact_mode { 5.0 } else { 9.0 }
     let msg_st = v.style(ui.Style {
         bg: .Some(p.surface)
         border: .Some(p.border)
         border_w: 1.0
         radius: 8.0
-        pad: ui.Insets.xy(12.0, 9.0)
+        pad: ui.Insets.xy(12.0, pad_y)
     })
     let sender_st = v.style(ui.Style {
         color: .Some(p.scarlet_text)
@@ -552,84 +765,104 @@ fn draw_message(
     })
     let ghost_st = blood_ghost_btn_style(mut v, p)
     let danger_st = blood_danger_btn_style(mut v, p)
+    let sender_name = matrix_core.sender_display_name(room, ev.sender)
+    let sender_av = match room.member_avatars.get_view(ev.sender) {
+        .Some(a) => a.to_owned()
+        .None => ""
+    }
 
-    v.col("msg_${ev.event_id}", ui.Box { gap: 4.0, style: msg_st }) { mut v =>
-        v.row("hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
-            v.text("sender", ev.sender, sender_st)
-            if ev.encrypted {
-                blood_emoji_badge(mut v, "enc_pill", emoji_images, "🔒", "E2EE", 12.0, p.chip_bg, p.scarlet_text, p.border_accent)
-            }
-            if ev.edited {
-                v.text("edited", "(edited)", muted_st)
-            }
-        }
-
-        match ev.reply_to_event_id {
-            .Some(parent_id) => {
-                let snippet = match matrix_core.find_event(room, parent_id) {
-                    .Some(parent) => if parent.redacted { "[deleted message]" } else if parent.encrypted { "🔒 [encrypted message]" } else { "${parent.sender}: ${parent.body}" }
-                    .None => "In reply to $parent_id"
-                }
-                v.row("reply_quote", ui.Box { style: reply_st }) { mut v =>
-                    v.text("reply_txt", snippet, muted_st)
-                }
-            }
-            .None => ()
-        }
-
-        if ev.redacted {
-            v.text("body", "[Message deleted]", muted_st)
-        } else if ev.encrypted {
-            v.text("body", "Encrypted message (verify device in sidebar to decrypt)", muted_st)
-        } else if (ev.msgtype == "m.image" || ev.msgtype == "m.sticker") && !ev.media_url.is_empty() {
-            match media_images.get_view(ev.media_url) {
-                .Some(mi) => {
-                    v.image("media_img", ui.Size { w: mi.width, h: mi.height }, mi.image)
-                    if !ev.body.is_empty() {
-                        v.text("media_cap", ev.body, muted_st)
+    v.row("msg_${ev.event_id}", ui.Box { gap: 10.0, style: msg_st }) { mut v =>
+        draw_avatar(mut v, "sav", media_images, sender_av, sender_name, ev.sender, 28.0, p)
+        v.col("mcol", ui.Box { w: .Fill, gap: if prefs.compact_mode { 2.0 } else { 4.0 } }) { mut v =>
+            v.row("hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                v.text("sender", sender_name, sender_st)
+                if prefs.show_timestamps {
+                    match formatted_times.get_view(ev.origin_server_ts) {
+                        .Some(t_str) => {
+                            if !t_str.is_empty() {
+                                v.text("ts", t_str.to_owned(), muted_st)
+                            }
+                        }
+                        .None => ()
                     }
                 }
-                .None => {
-                    if loading_media_urls.contains(ev.media_url) {
-                        v.text("body", "Loading image: ${ev.body}...", muted_st)
-                    } else {
-                        v.text("body", ev.body, body_st)
+                if ev.encrypted {
+                    blood_emoji_badge(mut v, "enc_pill", emoji_images, "🔒", "E2EE", 12.0, p.chip_bg, p.scarlet_text, p.border_accent)
+                }
+                if ev.edited {
+                    v.text("edited", "(edited)", muted_st)
+                }
+            }
+
+            match ev.reply_to_event_id {
+                .Some(parent_id) => {
+                    let snippet = match matrix_core.find_event(room, parent_id) {
+                        .Some(parent) => if parent.redacted { "[deleted message]" } else if parent.encrypted { "[encrypted message]" } else { "${matrix_core.sender_display_name(room, parent.sender)}: ${parent.body}" }
+                        .None => "In reply to $parent_id"
+                    }
+                    v.row("reply_quote", ui.Box { style: reply_st }) { mut v =>
+                        v.text("reply_txt", snippet, muted_st)
+                    }
+                }
+                .None => ()
+            }
+
+            if ev.redacted {
+                v.text("body", "[Message deleted]", muted_st)
+            } else if ev.encrypted {
+                v.text("body", "Encrypted message (open Settings -> Security to verify)", muted_st)
+            } else if (ev.msgtype == "m.image" || ev.msgtype == "m.sticker") && !ev.media_url.is_empty() {
+                match media_images.get_view(ev.media_url) {
+                    .Some(mi) => {
+                        v.image("media_img", ui.Size { w: mi.width, h: mi.height }, mi.image)
+                        if !ev.body.is_empty() {
+                            v.text("media_cap", ev.body, muted_st)
+                        }
+                    }
+                    .None => {
+                        if loading_media_urls.contains(ev.media_url) {
+                            v.text("body", "Loading image: ${ev.body}...", muted_st)
+                        } else {
+                            v.text("body", ev.body, body_st)
+                        }
+                    }
+                }
+            } else {
+                v.text("body", ev.body, body_st)
+            }
+
+            if !ev.reactions.is_empty() {
+                v.row("reactions", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
+                    for g in ev.reactions {
+                        let count = g.senders.len()
+                        blood_emoji_badge(mut v, "rx_${g.key}", emoji_images, g.key, "$count", 14.0, p.chip_bg, p.bone_text, p.border_accent)
+                        v.on_click(.React(ev.event_id.clone(), g.key.clone()))
                     }
                 }
             }
-        } else {
-            v.text("body", ev.body, body_st)
-        }
 
-        if !ev.reactions.is_empty() {
-            v.row("reactions", ui.Box { w: .Hug, gap: 6.0 }) { mut v =>
-                for g in ev.reactions {
-                    let count = g.senders.len()
-                    blood_emoji_badge(mut v, "rx_${g.key}", emoji_images, g.key, "$count", 14.0, p.chip_bg, p.bone_text, p.border_accent)
-                    v.on_click(.React(ev.event_id.clone(), g.key.clone()))
+            if prefs.show_read_receipts {
+                match room.read_receipts.get_view(ev.event_id) {
+                    .Some(readers) => {
+                        if !readers.is_empty() {
+                            v.text("receipts", "Seen by ${readers.len()}", muted_st)
+                        }
+                    }
+                    .None => ()
                 }
             }
-        }
 
-        match room.read_receipts.get_view(ev.event_id) {
-            .Some(readers) => {
-                if !readers.is_empty() {
-                    v.text("receipts", "Seen by ${readers.len()}", muted_st)
-                }
-            }
-            .None => ()
-        }
-
-        if !ev.redacted && !ev.encrypted {
-            v.row("actions", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-                v.button_styled("reply_btn", "Reply", ghost_st, .StartReply(ev.event_id.clone()))
-                draw_emoji_action_btn(mut v, "react_up", emoji_images, "👍", .React(ev.event_id.clone(), "👍"), ghost_st)
-                draw_emoji_action_btn(mut v, "react_heart", emoji_images, "❤️", .React(ev.event_id.clone(), "❤️"), ghost_st)
-                draw_emoji_action_btn(mut v, "react_laugh", emoji_images, "😂", .React(ev.event_id.clone(), "😂"), ghost_st)
-                draw_emoji_action_btn(mut v, "react_fire", emoji_images, "🔥", .React(ev.event_id.clone(), "🔥"), ghost_st)
-                if ev.sender == self_id {
-                    v.button_styled("edit_btn", "Edit", ghost_st, .StartEdit(ev.event_id.clone()))
-                    v.button_styled("del_btn", "Delete", danger_st, .Redact(ev.event_id.clone()))
+            if !ev.redacted && !ev.encrypted {
+                v.row("actions", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+                    v.button_styled("reply_btn", "Reply", ghost_st, .StartReply(ev.event_id.clone()))
+                    draw_emoji_action_btn(mut v, "react_up", emoji_images, "👍", .React(ev.event_id.clone(), "👍"), ghost_st)
+                    draw_emoji_action_btn(mut v, "react_heart", emoji_images, "❤️", .React(ev.event_id.clone(), "❤️"), ghost_st)
+                    draw_emoji_action_btn(mut v, "react_laugh", emoji_images, "😂", .React(ev.event_id.clone(), "😂"), ghost_st)
+                    draw_emoji_action_btn(mut v, "react_fire", emoji_images, "🔥", .React(ev.event_id.clone(), "🔥"), ghost_st)
+                    if ev.sender == self_id {
+                        v.button_styled("edit_btn", "Edit", ghost_st, .StartEdit(ev.event_id.clone()))
+                        v.button_styled("del_btn", "Delete", danger_st, .Redact(ev.event_id.clone()))
+                    }
                 }
             }
         }
@@ -688,9 +921,11 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                     .None => v.text("missing", "Room not loaded", muted_st)
                     .Some(room) => {
                         let name = matrix_core.room_display_name(room)
+                        let av_url = matrix_core.room_effective_avatar(room)
                         let loading = s.loading_history_rooms.contains(rid)
                         v.col("room_header", ui.Box { gap: 2.0 }) { mut v =>
                             v.row("room_title_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                                draw_avatar(mut v, "hdr_av", s.media_images, av_url, name, rid, 28.0, p)
                                 v.text("room_name", name, title_st)
                                 if room.is_encrypted {
                                     blood_emoji_badge(mut v, "hdr_e2ee", s.emoji_images, "🔒", "ENCRYPTED", 13.0, p.chip_bg, p.scarlet_text, p.border_accent)
@@ -702,7 +937,7 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                         }
                         blood_divider(mut v, "hdr_div", p.crimson, 2.0)
 
-                        v.scroll("timeline", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+                        v.scroll("timeline", ui.Box { h: .Fill, gap: if s.prefs.compact_mode { 4.0 } else { 8.0 } }) { mut v =>
                             if room.has_more_history {
                                 let hist_lbl = if loading { "Loading older messages..." } else { "Load older messages" }
                                 v.button_styled("load_older_btn", hist_lbl, subtle_st, .LoadOlderMessages)
@@ -711,27 +946,29 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                                 v.text("empty_tl", "No messages loaded yet.", muted_st)
                             }
                             for ev in room.timeline {
-                                draw_message(room, ev, s.client.user_id, s.emoji_images, s.media_images, s.loading_media_urls, mut v)
+                                draw_message(room, ev, s.client.user_id, s.emoji_images, s.media_images, s.loading_media_urls, s.prefs, s.formatted_times, mut v)
                             }
                         }
 
                         // Typing indicator (excluding self)
-                        let typers: Vec<str> = []
-                        for u in room.typing_users {
-                            if u != s.client.user_id {
-                                typers.push(u.clone())
+                        if s.prefs.show_typing_indicators {
+                            let typers: Vec<str> = []
+                            for u in room.typing_users {
+                                if u != s.client.user_id {
+                                    typers.push(matrix_core.sender_display_name(room, u.clone()))
+                                }
                             }
-                        }
-                        if !typers.is_empty() {
-                            let who = std.text.join(typers, ", ")
-                            v.text("typing", "$who typing...", muted_st)
+                            if !typers.is_empty() {
+                                let who = std.text.join(typers, ", ")
+                                v.text("typing", "$who typing...", muted_st)
+                            }
                         }
 
                         if room.is_encrypted {
                             let e2ee_msg = if s.backup_status.is_some() {
                                 "End-to-end encrypted"
                             } else if s.crypto_ready {
-                                "End-to-end encrypted — click Verify Device in sidebar for history"
+                                "End-to-end encrypted — open Settings -> Security for verification"
                             } else {
                                 "Initializing E2EE..."
                             }
@@ -779,7 +1016,11 @@ pub fn draw(s: AppState, mut v: ui.View<Msg>) {
         .Chat => {
             v.row("chat_root", ui.Box { h: .Fill }) { mut v =>
                 draw_sidebar(s, mut v)
-                draw_main_pane(s, mut v)
+                if s.show_settings {
+                    draw_settings(s, mut v)
+                } else {
+                    draw_main_pane(s, mut v)
+                }
             }
         }
     }

@@ -428,7 +428,7 @@ fn execute_action(
             }
             .None
         }
-        .FetchMedia { session, mxc_url, file_json } => {
+        .FetchMedia { session, mxc_url, file_json, max_w, max_h } => {
             let url = mxc_url.clone()
             let raw = match matrix_core.live_download_media(session, url) {
                 .Ok(b) => b
@@ -442,10 +442,38 @@ fn execute_action(
             } else {
                 raw
             }
-            match matrix_crypto.decode_image_rgba(plain.view_of(), 460u32, 340u32) {
+            match matrix_crypto.decode_image_rgba(plain.view_of(), max_w, max_h) {
                 .Ok(dec) => .Some(Msg.MediaDecoded(url, dec.width, dec.height, move dec.rgba))
                 .Err(_) => .Some(Msg.MediaFailed(url))
             }
+        }
+        .FetchProfile { session } => {
+            match matrix_core.live_fetch_profile(session, session.user_id) {
+                .Ok(prof) => .Some(Msg.ProfileLoaded(prof))
+                .Err(_) => .None
+            }
+        }
+        .SaveDisplayName { session, displayname } => {
+            match matrix_core.live_set_displayname(session, displayname) {
+                .Ok(_) => .Some(Msg.DisplayNameSaved(displayname.clone()))
+                .Err(err) => .Some(Msg.ProfileError(err))
+            }
+        }
+        .FetchDevices { session } => {
+            match matrix_core.live_fetch_devices(session) {
+                .Ok(devs) => .Some(Msg.DevicesLoaded(move devs))
+                .Err(err) => .Some(Msg.DevicesFailed(err))
+            }
+        }
+        .RenameDevice { session, device_id, display_name } => {
+            match matrix_core.live_rename_device(session, device_id, display_name) {
+                .Ok(_) => .Some(Msg.DeviceNameSaved(display_name.clone()))
+                .Err(err) => .Some(Msg.DevicesFailed(err))
+            }
+        }
+        .SavePrefs { prefs_json } => {
+            let _ = matrix_core.live_store_save_kv(paths.db_path, "user_prefs", prefs_json)
+            .None
         }
         .Login { homeserver, username, password } => {
             match matrix_core.live_login(homeserver, username, password) {
@@ -625,6 +653,31 @@ fn ensure_room_reaction_emojis(
     added
 }
 
+fn ensure_room_timestamps(
+    mut state: AppState,
+) -> bool needs { matrix_crypto.CryptoFfi } {
+    if !state.prefs.show_timestamps {
+        return false
+    }
+    let .Some(rid) = state.selected_room else { return false }
+    let .Some(room) = state.client.rooms.get_view(rid) else { return false }
+    let missing: Vec<i64> = []
+    for ev in room.timeline {
+        if ev.origin_server_ts > 0 && state.formatted_times.get_view(ev.origin_server_ts).is_none() {
+            missing.push(ev.origin_server_ts)
+        }
+    }
+    let added = false
+    for ts in missing {
+        let s = matrix_crypto.format_local_time(ts, state.prefs.use_24h_time)
+        if !s.is_empty() {
+            state.formatted_times.insert(ts, s)
+            added = true
+        }
+    }
+    added
+}
+
 fn scroll_timeline_to_bottom_now(
     mut scene: ui.Scene<Msg>,
     mut state: AppState,
@@ -683,8 +736,17 @@ pub fn main() -> u8 {
         let res_sink_b = res_sink_a.share()
         let res_sink_c = res_sink_a.share()
 
-        // Restore persisted session synchronously before opening the window (zero login flash).
+        // Restore persisted session and preferences synchronously before opening the window.
         let start_state = initial_state()
+        match matrix_core.live_store_load_kv(paths.db_path, "user_prefs") {
+            .Ok(opt_p) => match opt_p {
+                .Some(raw) => {
+                    let _ = reduce(mut start_state, .PrefsLoaded(decode_prefs(raw)))
+                }
+                .None => ()
+            }
+            .Err(_) => ()
+        }
         match matrix_core.live_store_load_session(paths.db_path) {
             .Ok(opt) => {
                 let boot_actions = reduce(mut start_state, .SavedSessionLoaded(opt))
@@ -766,11 +828,14 @@ pub fn main() -> u8 {
                     if ensure_room_reaction_emojis(mut sh, mut start_state, mut tried_emojis) {
                         got_any = true
                     }
+                    if ensure_room_timestamps(mut start_state) {
+                        got_any = true
+                    }
                     if got_any {
                         scene.invalidate()
                     }
                     let kind = scene.step_host_with(start_state, mut sh, draw)
-                    if start_state.scroll_timeline_to_bottom {
+                    if !start_state.show_settings && start_state.scroll_timeline_to_bottom {
                         start_state.scroll_timeline_to_bottom = false
                         match scroll_timeline_to_bottom_now(mut scene, mut start_state, mut sh) {
                             .Some(k2) => kind = k2

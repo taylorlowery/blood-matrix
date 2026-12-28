@@ -350,3 +350,40 @@ test "parse_mxc_url and download_media use authenticated v1 endpoint with v3 fal
         assert (std.text.from_utf8_slice(bytes.view_of())?) == "LEGACY"
     }
 }
+
+test "profile and device APIs fetch and update cleanly" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/profile/%40alice%3Aexample.org",
+            200u16,
+            r#"{"displayname":"Alice Crimson","avatar_url":"mxc://example.org/alice_av"}"#,
+        )
+        http.ClientStubCtrl.on_put(
+            "/_matrix/client/v3/profile/%40alice%3Aexample.org/displayname",
+            200u16,
+            "{}",
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/devices",
+            200u16,
+            r#"{"devices":[{"device_id":"DEV1","display_name":"Blood Linux","last_seen_ip":"127.0.0.1","last_seen_ts":1700000000000},{"device_id":"DEV2","display_name":"Element Phone"}]}"#,
+        )
+        http.ClientStubCtrl.on_put(
+            "/_matrix/client/v3/devices/DEV1",
+            200u16,
+            "{}",
+        )
+        let s = sample_session()
+        let p = fetch_profile(s, "@alice:example.org")?
+        assert p.displayname == "Alice Crimson"
+        assert p.avatar_url == "mxc://example.org/alice_av"
+        set_displayname(s, "Alice Blood")?
+        let devs = fetch_devices(s)?
+        assert devs.len() == 2
+        assert devs[0].device_id == "DEV1"
+        assert devs[0].display_name == "Blood Linux"
+        assert devs[1].device_id == "DEV2"
+        rename_device(s, "DEV1", "Workstation")?
+    }
+}

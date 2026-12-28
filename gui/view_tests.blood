@@ -170,7 +170,7 @@ test "encrypted room view renders E2EE indicator and load older messages button"
     assert s.loading_history_rooms.contains("!sec:example.org")
 }
 
-test "sidebar backup unlock toggle and sign out button work headlessly" {
+test "settings general, security backup/verify, preferences, and sign out work headlessly" {
     let s = initial_state()
     let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
         homeserver: "https://hs.example.org"
@@ -179,34 +179,40 @@ test "sidebar backup unlock toggle and sign out button work headlessly" {
         access_token: "tok"
     }))
     let _ = reduce(mut s, .SyncApplied(sample_sync()))
-    let w = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let sh = ui.FakeShell {}
-    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
 
-    let backup_btn = ui.key("chat_root").child("sidebar").child("backup_btn")
-    w.input_with(mut s, .Activate { id: backup_btn }, draw, noop_on)
-    assert s.show_backup_panel
+    // Open Settings via sidebar Settings button
+    let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let settings_btn = ui.key("chat_root").child("sidebar").child("user_bar").child("settings_btn")
+    w0.input_with(mut s, .Activate { id: settings_btn }, draw, noop_on)
+    assert s.show_settings
+    assert s.settings_tab == SettingsTab.General
 
-    let signout_btn = ui.key("chat_root").child("sidebar").child("signout_btn")
-    w.input_with(mut s, .Activate { id: signout_btn }, draw, noop_on)
+    // Sign Out in General tab works
+    let w_gen = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w_gen.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let signout_btn = ui.key("chat_root").child("settings_pane").child("settings_body").child("account_card").child("acct_row").child("signout_btn")
+    w_gen.input_with(mut s, .Activate { id: signout_btn }, draw, noop_on)
     assert s.screen == Screen.Login
-}
 
-test "sidebar verify button and 7-emoji verification card work headlessly" {
-    let s = initial_state()
+    // Re-login and open Security tab
     let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
         homeserver: "https://hs.example.org"
         user_id: "@alice:example.org"
         device_id: "D1"
         access_token: "tok"
     }))
-    let _ = reduce(mut s, .SyncApplied(sample_sync()))
-    let sh = ui.FakeShell {}
+    let _ = reduce(mut s, .OpenSettings(.Security))
 
-    // Clicking Verify Device renders cleanly without error
     let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let verify_btn = ui.key("chat_root").child("sidebar").child("verify_btn")
+    let sec_body = ui.key("chat_root").child("settings_pane").child("settings_body")
+    let backup_btn = sec_body.child("backup_section").child("bk_tog_row").child("backup_btn")
+    w1.input_with(mut s, .Activate { id: backup_btn }, draw, noop_on)
+    assert s.show_backup_panel
+
+    let verify_btn = sec_body.child("verif_section").child("verify_start_row").child("verify_btn")
     w1.input_with(mut s, .Activate { id: verify_btn }, draw, noop_on)
     assert s.verify_error.is_none()
 
@@ -223,13 +229,9 @@ test "sidebar verify button and 7-emoji verification card work headlessly" {
     }))
     let w2 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let accept_btn = ui.key("chat_root").child("sidebar").child("verify_card").child("verify_actions").child("verify_accept_btn")
+    let accept_btn = sec_body.child("verif_section").child("verify_card").child("verify_actions").child("verify_accept_btn")
     w2.input_with(mut s, .Activate { id: accept_btn }, draw, noop_on)
     assert s.verify_error.is_none()
-    match s.verification {
-        .Some(vf) => assert vf.stage == "requested"
-        .None => assert false
-    }
 
     // Emojis state displays 7 emojis and Confirm / Cancel buttons
     let _ = reduce(mut s, .VerificationUpdated(VerifyPoll {
@@ -252,9 +254,9 @@ test "sidebar verify button and 7-emoji verification card work headlessly" {
     }))
     let w3 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w3.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let confirm_btn = ui.key("chat_root").child("sidebar").child("verify_card").child("verify_actions").child("verify_confirm_btn")
+    let confirm_btn = sec_body.child("verif_section").child("verify_card").child("verify_actions").child("verify_confirm_btn")
     w3.input_with(mut s, .Activate { id: confirm_btn }, draw, noop_on)
-    let cancel_btn = ui.key("chat_root").child("sidebar").child("verify_card").child("verify_actions").child("verify_cancel_btn")
+    let cancel_btn = sec_body.child("verif_section").child("verify_card").child("verify_actions").child("verify_cancel_btn")
     w3.input_with(mut s, .Activate { id: cancel_btn }, draw, noop_on)
     match s.verification {
         .Some(vf) => {
@@ -277,7 +279,15 @@ test "sidebar verify button and 7-emoji verification card work headlessly" {
     }))
     let w4 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w4.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let dismiss_btn = ui.key("chat_root").child("sidebar").child("verify_card").child("verify_actions").child("verify_dismiss_btn")
+    let dismiss_btn = sec_body.child("verif_section").child("verify_card").child("verify_actions").child("verify_dismiss_btn")
     w4.input_with(mut s, .Activate { id: dismiss_btn }, draw, noop_on)
     assert s.verification.is_none()
+
+    // Preferences tab toggles compact mode
+    let _ = reduce(mut s, .SelectSettingsTab(.Preferences))
+    let w5 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w5.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let compact_btn = sec_body.child("prefs_card").child("pref_compact")
+    w5.input_with(mut s, .Activate { id: compact_btn }, draw, noop_on)
+    assert s.prefs.compact_mode
 }

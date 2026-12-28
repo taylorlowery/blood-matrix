@@ -133,6 +133,46 @@ pub fn live_fetch_joined_members(session: Session, room_id: str) -> Result<Vec<s
     }
 }
 
+pub fn live_fetch_profile(session: Session, user_id: str) -> Result<UserProfile, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { fetch_profile(session, user_id)? }
+        match res {
+            .Ok(p) => .Ok(p)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_set_displayname(session: Session, displayname: str) -> Result<(), str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { set_displayname(session, displayname)? }
+        match res {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_fetch_devices(session: Session) -> Result<Vec<DeviceInfo>, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { fetch_devices(session)? }
+        match res {
+            .Ok(devs) => .Ok(move devs)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
+pub fn live_rename_device(session: Session, device_id: str, display_name: str) -> Result<(), str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { rename_device(session, device_id, display_name)? }
+        match res {
+            .Ok(_) => .Ok(())
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
 pub fn live_download_media(session: Session, mxc_url: str) -> Result<Vec<u8>, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
         let res = try { download_media(session, mxc_url)? }

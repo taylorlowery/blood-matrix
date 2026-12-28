@@ -97,3 +97,13 @@ test "decode_image_rgba decodes valid 1x1 crimson PNG" {
         }
     }
 }
+
+test "format_local_time renders 24h and 12h clock strings" {
+    provide { CryptoFfi } {
+        let t24 = format_local_time(1_700_000_000_000, true)
+        assert t24.contains(":")
+        let t12 = format_local_time(1_700_000_000_000, false)
+        assert t12.contains(":")
+        assert t12.ends_with("AM") || t12.ends_with("PM")
+    }
+}

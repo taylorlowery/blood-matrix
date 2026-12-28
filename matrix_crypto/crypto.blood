@@ -19,6 +19,7 @@ shareable extern service CryptoFfi {
     fn raster_emoji_utf8(utf8: [u8], target_size: u32, mut out: [u8]) -> i64 = "bm_crypto_raster_emoji_utf8"
     fn decrypt_attachment(ct: [u8], file_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_decrypt_attachment"
     fn decode_image_rgba(data: [u8], max_w: u32, max_h: u32, mut out_dims: [u32], mut out_rgba: [u8]) -> i64 = "bm_crypto_decode_image_rgba"
+    fn format_local_time(ts_ms: i64, use_24h: u32, mut out: [u8]) -> i64 = "bm_crypto_format_local_time"
 }
 
 pub struct DecodedImage {
@@ -433,5 +434,16 @@ pub fn decode_image_rgba(data: [u8], max_w: u32, max_h: u32) -> Result<DecodedIm
             height: dims[1]
             rgba: move buf
         })
+    }
+}
+
+pub fn format_local_time(ts_ms: i64, use_24h: bool) -> str needs { CryptoFfi } {
+    let buf: Vec<u8> = Vec.filled(32, 0u8)
+    let flag: u32 = if use_24h { 1u32 } else { 0u32 }
+    let n = CryptoFfi.format_local_time(ts_ms, flag, mut buf.items.slice_mut(0, 32))
+    if n <= 0 {
+        ""
+    } else {
+        read_utf8_prefix(buf.view_of(), n.to_u64())
     }
 }

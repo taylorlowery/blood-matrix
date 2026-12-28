@@ -4,6 +4,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <setjmp.h>
+#include <time.h>
 
 #include <jpeglib.h>
 #include <png.h>
@@ -240,4 +241,30 @@ int64_t bm_crypto_decode_image_rgba(
 
     if (is_webp_alloc) WebPFree(src); else free(src);
     return (int64_t)need;
+}
+
+int64_t bm_crypto_format_local_time(int64_t ts_ms, uint32_t use_24h, uint8_t *out, size_t out_cap) {
+    if (!out || out_cap == 0) {
+        return 0;
+    }
+    time_t secs = (time_t)(ts_ms / 1000);
+    struct tm lt;
+    if (!localtime_r(&secs, &lt)) {
+        return 0;
+    }
+    char buf[32];
+    size_t n = strftime(buf, sizeof(buf), use_24h ? "%H:%M" : "%I:%M %p", &lt);
+    if (n == 0) {
+        return 0;
+    }
+    const char *start = buf;
+    if (!use_24h && n > 1 && start[0] == '0') {
+        start++;
+        n--;
+    }
+    if (n > out_cap) {
+        n = out_cap;
+    }
+    memcpy(out, start, n);
+    return (int64_t)n;
 }

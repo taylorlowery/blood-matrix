@@ -613,3 +613,62 @@ test "sync and apply_decrypted_event extract plain and encrypted m.image metadat
     assert room.timeline[1].media_w == 800u32
     assert room.timeline[1].media_h == 600u32
 }
+
+test "unnamed DM resolves title and avatar from m.room.member and m.direct partner" {
+    let payload = r#"{
+      "next_batch": "s9",
+      "account_data": {
+        "events": [
+          {
+            "type": "m.direct",
+            "content": {
+              "@bob:example.org": ["!dm_bob:example.org"],
+              "@carol:example.org": ["!dm_carol:example.org"]
+            }
+          }
+        ]
+      },
+      "rooms": {
+        "join": {
+          "!dm_bob:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.member", "state_key": "@alice:example.org", "content": {"membership": "join", "displayname": "Alice"}},
+                {"type": "m.room.member", "state_key": "@bob:example.org", "content": {"membership": "join", "displayname": "Bob", "avatar_url": "mxc://example.org/bob_av"}}
+              ]
+            },
+            "timeline": {"events": []}
+          },
+          "!dm_carol:example.org": {
+            "state": {"events": []},
+            "timeline": {"events": []}
+          },
+          "!room_av:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.name", "content": {"name": "Crimson Lounge"}},
+                {"type": "m.room.avatar", "content": {"url": "mxc://example.org/room_av"}}
+              ]
+            },
+            "timeline": {"events": []}
+          }
+        }
+      }
+    }"#
+
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, payload)?
+
+    let bob_dm = st.rooms.get("!dm_bob:example.org")?
+    assert bob_dm.is_direct
+    assert room_display_name(bob_dm) == "Bob"
+    assert room_effective_avatar(bob_dm) == "mxc://example.org/bob_av"
+    assert sender_display_name(bob_dm, "@bob:example.org") == "Bob"
+
+    let carol_dm = st.rooms.get("!dm_carol:example.org")?
+    assert carol_dm.is_direct
+    assert room_display_name(carol_dm) == "@carol:example.org"
+
+    let r = st.rooms.get("!room_av:example.org")?
+    assert room_effective_avatar(r) == "mxc://example.org/room_av"
+}

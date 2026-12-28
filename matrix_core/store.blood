@@ -153,3 +153,29 @@ pub fn live_store_clear_session(db_path: str) -> Result<(), str> needs { std.sys
         .Err(e) => .Err("DB clear failed: $e")
     }
 }
+
+pub fn live_store_save_kv(db_path: str, key: str, val: str) -> Result<(), str> needs { std.sys.Fs, std.sys.Clock } {
+    let res = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            init_store_schema()?
+            store_save_kv(key, val)?
+        }
+    }
+    match res {
+        .Ok(_) => .Ok(())
+        .Err(e) => .Err("DB kv save failed: $e")
+    }
+}
+
+pub fn live_store_load_kv(db_path: str, key: str) -> Result<Option<str>, str> needs { std.sys.Fs, std.sys.Clock } {
+    let res = try {
+        provide { sql.sqlite.Open(db_path, sql.sqlite.OpenOptions {}) } {
+            init_store_schema()?
+            store_load_kv(key)?
+        }
+    }
+    match res {
+        .Ok(opt) => .Ok(opt)
+        .Err(e) => .Err("DB kv load failed: $e")
+    }
+}
