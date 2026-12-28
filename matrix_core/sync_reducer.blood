@@ -168,7 +168,7 @@ fn event_index(room: RoomState, event_id: str) -> Option<u64> {
     .None
 }
 
-fn add_reaction_to_event(mut ev: TimelineEvent, key: str, sender: str) {
+fn add_reaction_to_event(mut ev: TimelineEvent, key: str, sender: str, reaction_event_id: str) {
     let found: Option<u64> = .None
     for i in 0..ev.reactions.len() {
         if ev.reactions[i].key == key {
@@ -178,26 +178,40 @@ fn add_reaction_to_event(mut ev: TimelineEvent, key: str, sender: str) {
     }
     match found {
         .Some(gi) => {
-            if !ev.reactions[gi].senders.contains(sender) {
-                let g = ev.reactions[gi].clone()
+            let g = ev.reactions[gi].clone()
+            if !g.senders.contains(sender) {
                 g.senders.push(sender.clone())
+                if !reaction_event_id.is_empty() {
+                    g.event_ids.insert(sender.clone(), reaction_event_id.clone())
+                }
+                ev.reactions[gi] = move g
+            } else if !reaction_event_id.is_empty() && g.event_ids.get_view(sender).is_none() {
+                g.event_ids.insert(sender.clone(), reaction_event_id.clone())
                 ev.reactions[gi] = move g
             }
         }
         .None => {
+            let eids: Map<str, str> = Map.new()
+            if !reaction_event_id.is_empty() {
+                eids.insert(sender.clone(), reaction_event_id.clone())
+            }
             ev.reactions.push(ReactionGroup {
                 key: key.clone()
                 senders: [sender.clone()]
+                event_ids: move eids
             })
         }
     }
 }
 
-fn add_reaction(mut room: RoomState, target_event_id: str, key: str, sender: str) {
+fn add_reaction(mut room: RoomState, target_event_id: str, key: str, sender: str, reaction_event_id: str) {
+    if !reaction_event_id.is_empty() && room.pending_redactions.contains(reaction_event_id) {
+        return
+    }
     match event_index(room, target_event_id) {
         .Some(idx) => {
             let ev = room.timeline[idx].clone()
-            add_reaction_to_event(mut ev, key, sender)
+            add_reaction_to_event(mut ev, key, sender, reaction_event_id)
             room.timeline[idx] = move ev
         }
         .None => {
@@ -205,9 +219,71 @@ fn add_reaction(mut room: RoomState, target_event_id: str, key: str, sender: str
                 target_event_id: target_event_id.clone()
                 key: key.clone()
                 sender: sender.clone()
+                reaction_event_id: reaction_event_id.clone()
             })
         }
     }
+}
+
+fn redact_reaction_event(mut room: RoomState, reaction_event_id: str) -> bool {
+    let removed = false
+    for ti in 0..room.timeline.len() {
+        let ev = room.timeline[ti].clone()
+        let next_groups: Vec<ReactionGroup> = []
+        let changed = false
+        for g in ev.reactions {
+            let drop_sender: Option<str> = .None
+            for s in g.senders {
+                match g.event_ids.get_view(s) {
+                    .Some(eid) => {
+                        if eid == reaction_event_id {
+                            drop_sender = .Some(s.clone())
+                            break
+                        }
+                    }
+                    .None => ()
+                }
+            }
+            match drop_sender {
+                .Some(ds) => {
+                    changed = true
+                    removed = true
+                    let ng = g.clone()
+                    let _ = ng.event_ids.remove(ds)
+                    let ns: Vec<str> = []
+                    for s in ng.senders {
+                        if s != ds {
+                            ns.push(s.clone())
+                        }
+                    }
+                    ng.senders = move ns
+                    if !ng.senders.is_empty() {
+                        next_groups.push(move ng)
+                    }
+                }
+                .None => next_groups.push(g.clone())
+            }
+        }
+        if changed {
+            ev.reactions = move next_groups
+            room.timeline[ti] = move ev
+        }
+    }
+    if removed {
+        return true
+    }
+    let next_pending: Vec<PendingReaction> = []
+    for pr in room.pending_reactions {
+        if !pr.reaction_event_id.is_empty() && pr.reaction_event_id == reaction_event_id {
+            removed = true
+        } else {
+            next_pending.push(pr.clone())
+        }
+    }
+    if removed {
+        room.pending_reactions = move next_pending
+    }
+    removed
 }
 
 fn apply_pending_to_event(mut room: RoomState, ev_in: TimelineEvent) -> TimelineEvent {
@@ -233,7 +309,9 @@ fn apply_pending_to_event(mut room: RoomState, ev_in: TimelineEvent) -> Timeline
     }
     for pr in room.pending_reactions {
         if pr.target_event_id == eid {
-            add_reaction_to_event(mut ev, pr.key, pr.sender)
+            if pr.reaction_event_id.is_empty() || !room.pending_redactions.contains(pr.reaction_event_id) {
+                add_reaction_to_event(mut ev, pr.key, pr.sender, pr.reaction_event_id)
+            }
         }
     }
     move ev
@@ -289,8 +367,10 @@ fn parse_timeline_event(mut room: RoomState, ev: std.json.Cursor) -> Option<Time
                     room.timeline[idx] = move orig
                 }
                 .None => {
-                    if !room.pending_redactions.contains(target) {
-                        room.pending_redactions.push(target)
+                    if !redact_reaction_event(mut room, target) {
+                        if !room.pending_redactions.contains(target) {
+                            room.pending_redactions.push(target)
+                        }
                     }
                 }
             }
@@ -328,7 +408,7 @@ fn parse_timeline_event(mut room: RoomState, ev: std.json.Cursor) -> Option<Time
             let target = rel.str_or("event_id", "") ?? ""
             let key = rel.str_or("key", "") ?? ""
             if !target.is_empty() && !key.is_empty() && !sender.is_empty() {
-                add_reaction(mut room, target, key, sender)
+                add_reaction(mut room, target, key, sender, event_id)
             }
         }
         return .None

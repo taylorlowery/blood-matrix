@@ -653,6 +653,38 @@ fn ensure_room_reaction_emojis(
     added
 }
 
+fn ensure_picker_emojis(
+    mut sh: ui.Window,
+    mut state: AppState,
+    mut tried: Set<str>,
+) -> bool needs { ui.WindowHost, matrix_crypto.CryptoFfi } {
+    if state.emoji_picker_event_id.is_none() {
+        return false
+    }
+    let items = filter_emoji_catalog(state.emoji_picker_category, state.emoji_picker_query)
+    let missing: Vec<str> = []
+    for item in items {
+        if !tried.contains(item.symbol) {
+            let _ = tried.insert(item.symbol.clone())
+            missing.push(item.symbol.clone())
+        }
+    }
+    let added = false
+    for sym in missing {
+        match matrix_crypto.raster_emoji(sym, 48u32) {
+            .Some(rgba) => {
+                let img = sh.upload_image(rgba.view_of(), 48u64, 48u64)
+                if img != ui.ImageId.none() {
+                    let _ = state.emoji_images.insert(sym.clone(), img)
+                    added = true
+                }
+            }
+            .None => ()
+        }
+    }
+    added
+}
+
 fn ensure_room_timestamps(
     mut state: AppState,
 ) -> bool needs { matrix_crypto.CryptoFfi } {
@@ -826,6 +858,9 @@ pub fn main() -> u8 {
                         }
                     }
                     if ensure_room_reaction_emojis(mut sh, mut start_state, mut tried_emojis) {
+                        got_any = true
+                    }
+                    if ensure_picker_emojis(mut sh, mut start_state, mut tried_emojis) {
                         got_any = true
                     }
                     if ensure_room_timestamps(mut start_state) {

@@ -291,3 +291,79 @@ test "settings general, security backup/verify, preferences, and sign out work h
     w5.input_with(mut s, .Activate { id: compact_btn }, draw, noop_on)
     assert s.prefs.compact_mode
 }
+
+test "emoji picker opens from message actions, switches category, taps emoji tile, and closes" {
+    let rx_sync = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "state": {"events": [{"type": "m.room.name", "content": {"name": "Reacts"}}]},
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$m1",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 100,
+                  "content": {"msgtype": "m.text", "body": "hello world"}
+                },
+                {
+                  "event_id": "$rx1",
+                  "type": "m.reaction",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 101,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$m1", "key": "😬"}}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(rx_sync))
+    let sh = ui.FakeShell {}
+
+    // Open picker from message + React button
+    let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let open_btn = ui.key("chat_root").child("main_pane").child("timeline").child(r"msg_$m1").child("mcol").child("actions").child("react_picker_btn")
+    w0.input_with(mut s, .Activate { id: open_btn }, draw, noop_on)
+    assert s.emoji_picker_event_id == .Some(r"$m1")
+
+    // Switch to Smileys category inside picker
+    let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let picker = ui.key("chat_root").child("main_pane").child("emoji_picker")
+    let smileys_btn = picker.child("ep_cats").child("cat_smileys")
+    w1.input_with(mut s, .Activate { id: smileys_btn }, draw, noop_on)
+    assert s.emoji_picker_category == EmojiCategory.Smileys
+
+    // Narrow to grimacing so it is at ep_row_0 and click tile (picker stays open)
+    let _ = reduce(mut s, .EmojiPickerQueryChanged("grimacing"))
+    let w2 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let tile = picker.child("ep_grid").child("ep_row_0").child("ep_😬")
+    w2.input_with(mut s, .Activate { id: tile }, draw, noop_on)
+    assert s.emoji_picker_event_id == .Some(r"$m1")
+
+    // Close picker via Done button
+    let close_btn = picker.child("ep_hdr").child("emoji_picker_close_btn")
+    w2.input_with(mut s, .Activate { id: close_btn }, draw, noop_on)
+    assert s.emoji_picker_event_id.is_none()
+
+    // Re-open picker via + pill at end of reaction pills row
+    let w3 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w3.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let rx_add_btn = ui.key("chat_root").child("main_pane").child("timeline").child(r"msg_$m1").child("mcol").child("reactions").child("rx_add_btn")
+    w3.input_with(mut s, .Activate { id: rx_add_btn }, draw, noop_on)
+    assert s.emoji_picker_event_id == .Some(r"$m1")
+}

@@ -653,3 +653,105 @@ test "Settings tabs, devices fetch, preferences round-trip, and avatar queueing"
     }
     assert saw_av
 }
+
+test "emoji picker search, categories, custom emoji submit, and ToggleReact send vs redact" {
+    let rx_sync = r#"{
+      "next_batch": "s3",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "state": {"events": [{"type": "m.room.name", "content": {"name": "Chat"}}]},
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$m1",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 100,
+                  "content": {"msgtype": "m.text", "body": "oof"}
+                },
+                {
+                  "event_id": "$rx_mine",
+                  "type": "m.reaction",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 101,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$m1", "key": "😬"}}
+                },
+                {
+                  "event_id": "$rx_other",
+                  "type": "m.reaction",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 102,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$m1", "key": "😬"}}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+
+    // Catalog search finds grimacing across categories even while filtered to Food
+    let hits = filter_emoji_catalog(.Food, "grimacing")
+    assert !hits.is_empty()
+    assert hits[0].symbol == "😬"
+
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+    let _ = reduce(mut s, .SyncApplied(rx_sync))
+
+    // ToggleReact on already-reacted 😬 emits RedactEvent for Alice's reaction event ID
+    let a_unreact = reduce(mut s, .ToggleReact(r"$m1", "😬"))
+    assert a_unreact.len() == 1
+    match a_unreact[0] {
+        .RedactEvent { room_id, event_id, .. } => {
+            assert room_id == "!r:example.org"
+            assert event_id == r"$rx_mine"
+        }
+        _ => assert false
+    }
+
+    // ToggleReact on a second emoji 🔥 emits SendReaction (multi-emoji support)
+    let a_add = reduce(mut s, .ToggleReact(r"$m1", "🔥"))
+    assert a_add.len() == 1
+    match a_add[0] {
+        .SendReaction { room_id, event_id, key, .. } => {
+            assert room_id == "!r:example.org"
+            assert event_id == r"$m1"
+            assert key == "🔥"
+        }
+        _ => assert false
+    }
+
+    // OpenEmojiPicker, search, paste, and SubmitEmojiPickerQuery keep picker open
+    let _ = reduce(mut s, .OpenEmojiPicker(r"$m1"))
+    assert s.emoji_picker_event_id == .Some(r"$m1")
+    let _ = reduce(mut s, .EmojiPickerCategoryChanged(.Smileys))
+    assert s.emoji_picker_category == EmojiCategory.Smileys
+    let _ = reduce(mut s, .EmojiPickerQueryChanged("grimacing"))
+    let a_sub_match = reduce(mut s, .SubmitEmojiPickerQuery)
+    assert s.emoji_picker_event_id == .Some(r"$m1")
+    assert a_sub_match.len() == 1
+    match a_sub_match[0] {
+        .RedactEvent { event_id, .. } => assert event_id == r"$rx_mine"
+        _ => assert false
+    }
+
+    // Custom emoji not in catalog submits raw pasted/typed Unicode emoji
+    let _ = reduce(mut s, .EmojiPickerQueryChanged(""))
+    let _ = reduce(mut s, .ClipboardPasted(.EmojiSearch, "🫖\n"))
+    assert s.emoji_picker_query == "🫖"
+    let a_custom = reduce(mut s, .SubmitEmojiPickerQuery)
+    assert a_custom.len() == 1
+    match a_custom[0] {
+        .SendReaction { key, .. } => assert key == "🫖"
+        _ => assert false
+    }
+
+    // Close / SignOut clear picker state
+    let _ = reduce(mut s, .CloseEmojiPicker)
+    assert s.emoji_picker_event_id.is_none()
+    let _ = reduce(mut s, .OpenEmojiPicker(r"$m1"))
+    let _ = reduce(mut s, .SelectRoom("!r:example.org"))
+    assert s.emoji_picker_event_id.is_none()
+}

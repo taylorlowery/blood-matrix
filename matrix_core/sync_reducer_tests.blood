@@ -672,3 +672,126 @@ test "unnamed DM resolves title and avatar from m.room.member and m.direct partn
     let r = st.rooms.get("!room_av:example.org")?
     assert room_effective_avatar(r) == "mxc://example.org/room_av"
 }
+
+test "multi-emoji reactions track event IDs and redactions decrement or remove groups" {
+    let payload = r#"{
+      "next_batch": "s10",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$m1",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 100,
+                  "content": {"msgtype": "m.text", "body": "wild"}
+                },
+                {
+                  "event_id": "$rx_a1",
+                  "type": "m.reaction",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 101,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$m1", "key": "😬"}}
+                },
+                {
+                  "event_id": "$rx_b1",
+                  "type": "m.reaction",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 102,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$m1", "key": "😬"}}
+                },
+                {
+                  "event_id": "$rx_a2",
+                  "type": "m.reaction",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 103,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$m1", "key": "🔥"}}
+                },
+                {
+                  "event_id": "$rx_a3",
+                  "type": "m.reaction",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 104,
+                  "content": {"m.relates_to": {"rel_type": "m.annotation", "event_id": "$m1", "key": "🩸"}}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, payload)?
+    let r1 = st.rooms.get("!r:example.org")?
+    let ev1 = r1.timeline[0].clone()
+    assert ev1.reactions.len() == 3
+    assert reaction_count(ev1, "😬") == 2
+    assert reaction_count(ev1, "🔥") == 1
+    assert reaction_count(ev1, "🩸") == 1
+    assert self_reaction_event_id(ev1, "😬", "@alice:example.org") == .Some(r"$rx_a1")
+    assert self_reaction_event_id(ev1, "😬", "@bob:example.org") == .Some(r"$rx_b1")
+    assert self_reaction_event_id(ev1, "🔥", "@alice:example.org") == .Some(r"$rx_a2")
+    assert self_reaction_event_id(ev1, "🩸", "@alice:example.org") == .Some(r"$rx_a3")
+    assert self_reaction_event_id(ev1, "❤️", "@alice:example.org").is_none()
+
+    // Redacting Alice's grimacing decrements count 2 -> 1
+    let red1 = r#"{
+      "next_batch": "s11",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$red_a1",
+                  "type": "m.room.redaction",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 110,
+                  "redacts": "$rx_a1",
+                  "content": {}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    apply_sync_json(mut st, red1)?
+    let ev2 = st.rooms.get("!r:example.org")?.timeline[0].clone()
+    assert reaction_count(ev2, "😬") == 1
+    assert !has_reaction_from(ev2, "😬", "@alice:example.org")
+    assert self_reaction_event_id(ev2, "😬", "@alice:example.org").is_none()
+    assert has_reaction_from(ev2, "😬", "@bob:example.org")
+
+    // Redacting Bob's grimacing removes the entire group (1 -> removed)
+    let red2 = r#"{
+      "next_batch": "s12",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$red_b1",
+                  "type": "m.room.redaction",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 111,
+                  "redacts": "$rx_b1",
+                  "content": {}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    apply_sync_json(mut st, red2)?
+    let ev3 = st.rooms.get("!r:example.org")?.timeline[0].clone()
+    assert reaction_count(ev3, "😬") == 0
+    assert ev3.reactions.len() == 2
+    assert reaction_count(ev3, "🔥") == 1
+    assert reaction_count(ev3, "🩸") == 1
+}

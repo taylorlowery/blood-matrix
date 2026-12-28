@@ -1,0 +1,194 @@
+namespace gui
+
+@derive(Copy, Eq)
+pub enum EmojiCategory {
+    All
+    Smileys
+    Gestures
+    Hearts
+    Animals
+    Food
+    Objects
+}
+
+@derive(Eq)
+pub struct EmojiEntry {
+    pub symbol: str
+    pub name: str
+    pub keywords: str
+    pub category: EmojiCategory
+}
+
+fn entry(symbol: str, name: str, keywords: str, category: EmojiCategory) -> EmojiEntry {
+    EmojiEntry { symbol: symbol.clone(), name: name.clone(), keywords: keywords.clone(), category }
+}
+
+pub fn emoji_catalog() -> Vec<EmojiEntry> {
+    [
+        // Smileys
+        entry("😀", "grinning", "smile happy face", .Smileys)
+        entry("😃", "smiley", "happy grin smile", .Smileys)
+        entry("😄", "smile", "happy laugh joy", .Smileys)
+        entry("😁", "grin", "beam teeth smile", .Smileys)
+        entry("😆", "laughing", "xd lol haha", .Smileys)
+        entry("😅", "sweat smile", "phew relief nervous", .Smileys)
+        entry("🤣", "rofl", "lol laughing rolling floor", .Smileys)
+        entry("😂", "joy", "tears laugh lol crying", .Smileys)
+        entry("🙂", "slight smile", "ok fine calm", .Smileys)
+        entry("🙃", "upside down", "sarcasm silly", .Smileys)
+        entry("😉", "wink", "flirt joke", .Smileys)
+        entry("😊", "blush", "smile warm shy", .Smileys)
+        entry("😍", "heart eyes", "love adore crush", .Smileys)
+        entry("🥰", "smiling hearts", "love cute warm", .Smileys)
+        entry("😘", "kiss", "love heart muah", .Smileys)
+        entry("😎", "cool", "sunglasses shades swag", .Smileys)
+        entry("🤩", "star struck", "wow amazed excited", .Smileys)
+        entry("🥳", "partying", "celebrate birthday woo", .Smileys)
+        entry("🤔", "thinking", "hmm wonder ponder", .Smileys)
+        entry("🫡", "salute", "yes sir respect o7", .Smileys)
+        entry("🫠", "melting", "cringe hot embarrassed", .Smileys)
+        entry("🤨", "raised eyebrow", "skeptical sus doubt", .Smileys)
+        entry("😐", "neutral", "meh blank", .Smileys)
+        entry("🙄", "eye roll", "whatever annoyed", .Smileys)
+        entry("😬", "grimacing", "awkward yikes oof cringe eek", .Smileys)
+        entry("😮", "open mouth", "wow surprised gasp", .Smileys)
+        entry("😲", "astonished", "shocked amazed", .Smileys)
+        entry("😳", "flushed", "shy embarrassed omg", .Smileys)
+        entry("🤯", "mind blown", "explode shocked brain", .Smileys)
+        entry("🥺", "pleading", "puppy eyes please", .Smileys)
+        entry("😢", "cry", "sad tear", .Smileys)
+        entry("😭", "sob", "crying loud sad bawl", .Smileys)
+        entry("😤", "triumph", "huff annoyed proud", .Smileys)
+        entry("😠", "angry", "mad grumpy", .Smileys)
+        entry("😡", "rage", "furious mad red", .Smileys)
+        entry("🤬", "swearing", "curse angry mad", .Smileys)
+        entry("😱", "scream", "fear shock omg", .Smileys)
+        entry("😴", "sleeping", "tired zzz snooze", .Smileys)
+        entry("🤮", "vomiting", "sick gross barf", .Smileys)
+        entry("🤡", "clown", "fool silly joke", .Smileys)
+        entry("💀", "skull", "dead ded laugh rip", .Smileys)
+        entry("💩", "poop", "crap shit", .Smileys)
+        entry("😈", "devil", "imp mischievous", .Smileys)
+        entry("👻", "ghost", "boo spooky", .Smileys)
+        entry("🤖", "robot", "bot ai machine", .Smileys)
+        entry("👽", "alien", "ufo space", .Smileys)
+
+        // Gestures & People
+        entry("👍", "thumbs up", "yes ok like approve +1", .Gestures)
+        entry("👎", "thumbs down", "no dislike boo -1", .Gestures)
+        entry("👏", "clap", "applause bravo gg", .Gestures)
+        entry("🙌", "raised hands", "yay hooray praise", .Gestures)
+        entry("🙏", "pray", "thanks please appreciate", .Gestures)
+        entry("🤝", "handshake", "deal agree thanks", .Gestures)
+        entry("👌", "ok hand", "nice perfect chef", .Gestures)
+        entry("✌️", "victory", "peace two", .Gestures)
+        entry("🤞", "crossed fingers", "luck hope", .Gestures)
+        entry("🤙", "call me", "shaka chill", .Gestures)
+        entry("💪", "muscle", "strong flex power", .Gestures)
+        entry("🫶", "heart hands", "love care thanks", .Gestures)
+        entry("🤦", "facepalm", "duh sigh", .Gestures)
+        entry("🤷", "shrug", "idk dunno", .Gestures)
+        entry("👀", "eyes", "look watching sus see", .Gestures)
+        entry("🧠", "brain", "smart big mind", .Gestures)
+        entry("👋", "wave", "hello hi bye", .Gestures)
+        entry("☝️", "point up", "this actually", .Gestures)
+        entry("🫡", "salute", "respect o7", .Gestures)
+
+        // Hearts & Vibes
+        entry("❤️", "red heart", "love like", .Hearts)
+        entry("🧡", "orange heart", "love warm", .Hearts)
+        entry("💛", "yellow heart", "love friendship", .Hearts)
+        entry("💚", "green heart", "love nature", .Hearts)
+        entry("💙", "blue heart", "love trust", .Hearts)
+        entry("💜", "purple heart", "love", .Hearts)
+        entry("🖤", "black heart", "dark goth love", .Hearts)
+        entry("💔", "broken heart", "sad heartbreak", .Hearts)
+        entry("💯", "hundred", "100 true facts real", .Hearts)
+        entry("🔥", "fire", "lit hot flame awesome", .Hearts)
+        entry("✨", "sparkles", "magic shiny new", .Hearts)
+        entry("⚡", "zap", "lightning fast energy", .Hearts)
+        entry("🎉", "tada", "party celebrate congrats", .Hearts)
+        entry("🎊", "confetti", "celebrate party", .Hearts)
+        entry("🩸", "blood", "drop crimson bloodlang", .Hearts)
+        entry("💥", "boom", "collision explode bang", .Hearts)
+        entry("🌟", "glowing star", "awesome great", .Hearts)
+        entry("💫", "dizzy", "sparkle star", .Hearts)
+
+        // Animals
+        entry("🐶", "dog", "puppy pet woof", .Animals)
+        entry("🐱", "cat", "kitty pet meow", .Animals)
+        entry("🦊", "fox", "sly cute", .Animals)
+        entry("🐻", "bear", "animal", .Animals)
+        entry("🐼", "panda", "cute bear", .Animals)
+        entry("🐸", "frog", "pepe toad", .Animals)
+        entry("🦆", "duck", "quack bird", .Animals)
+        entry("🐧", "penguin", "linux tux", .Animals)
+        entry("🐍", "snake", "python hiss", .Animals)
+        entry("🦀", "crab", "rust ferris", .Animals)
+        entry("🦄", "unicorn", "magic rare", .Animals)
+        entry("🐛", "bug", "insect error debug", .Animals)
+        entry("🐟", "fish", "swim sea", .Animals)
+        entry("🐙", "octopus", "sea tentacle", .Animals)
+        entry("🦋", "butterfly", "pretty bug", .Animals)
+        entry("🐐", "goat", "greatest best", .Animals)
+
+        // Food & Drink
+        entry("🍕", "pizza", "food slice cheese", .Food)
+        entry("🍔", "burger", "food hamburger", .Food)
+        entry("🌮", "taco", "food mexican", .Food)
+        entry("🍿", "popcorn", "movie drama snack", .Food)
+        entry("🎂", "cake", "birthday party dessert", .Food)
+        entry("🍪", "cookie", "sweet snack", .Food)
+        entry("🌽", "corn", "cob vegetable", .Food)
+        entry("☕", "coffee", "cafe tea morning drink", .Food)
+        entry("🍺", "beer", "cheers drink pub", .Food)
+        entry("🍷", "wine", "drink glass cheers", .Food)
+        entry("🍎", "apple", "fruit red", .Food)
+        entry("🍌", "banana", "fruit yellow", .Food)
+        entry("🍓", "strawberry", "fruit berry", .Food)
+
+        // Objects & Symbols
+        entry("✅", "check", "yes done ok green", .Objects)
+        entry("❌", "cross", "no wrong cancel x", .Objects)
+        entry("❓", "question", "what ask confused", .Objects)
+        entry("❗", "exclamation", "important alert bang", .Objects)
+        entry("💡", "bulb", "idea smart light", .Objects)
+        entry("📌", "pushpin", "pin note bookmark", .Objects)
+        entry("🔒", "lock", "secure encrypted e2ee", .Objects)
+        entry("🔑", "key", "password unlock secret", .Objects)
+        entry("🚀", "rocket", "ship launch fast moon", .Objects)
+        entry("🏆", "trophy", "win champion first", .Objects)
+        entry("🎯", "dart", "target bullseye goal", .Objects)
+        entry("💻", "laptop", "code computer dev", .Objects)
+        entry("🎧", "headphones", "music audio listen", .Objects)
+        entry("🎸", "guitar", "music rock", .Objects)
+        entry("🔔", "bell", "notify alert ping", .Objects)
+        entry("🎁", "gift", "present box", .Objects)
+        entry("⏰", "alarm", "time clock late", .Objects)
+        entry("🏁", "flag", "finish done race", .Objects)
+    ]
+}
+
+pub fn filter_emoji_catalog(category: EmojiCategory, query: str) -> Vec<EmojiEntry> {
+    let q = query.trim()
+    let all = emoji_catalog()
+    let out: Vec<EmojiEntry> = []
+    let seen: Set<str> = Set.new()
+    for item in all {
+        if seen.contains(item.symbol) {
+            continue
+        }
+        let matches = if !q.is_empty() {
+            contains_ascii_ci(item.name, q) ||
+            contains_ascii_ci(item.keywords, q) ||
+            item.symbol.contains(q)
+        } else {
+            category == .All || item.category == category
+        }
+        if matches {
+            let _ = seen.insert(item.symbol.clone())
+            out.push(item.clone())
+        }
+    }
+    out
+}

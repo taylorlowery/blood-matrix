@@ -41,6 +41,7 @@ pub struct BackupKeysDownload {
 pub struct ReactionGroup {
     pub key: str
     pub senders: Vec<str> = []
+    pub event_ids: Map<str, str> = Map.new()
 }
 
 @derive(Eq, Show)
@@ -69,6 +70,7 @@ pub struct PendingReaction {
     pub target_event_id: str
     pub key: str
     pub sender: str
+    pub reaction_event_id: str = ""
 }
 
 @derive(Eq, Show)
@@ -180,4 +182,21 @@ pub fn has_reaction_from(ev: TimelineEvent, key: str, user_id: str) -> bool {
         }
     }
     false
+}
+
+pub fn self_reaction_event_id(ev: TimelineEvent, key: str, user_id: str) -> Option<str> {
+    for g in ev.reactions {
+        if g.key == key {
+            match g.event_ids.get_view(user_id) {
+                .Some(eid) => {
+                    if !eid.is_empty() {
+                        return .Some(eid.to_owned())
+                    }
+                    return .None
+                }
+                .None => return .None
+            }
+        }
+    }
+    .None
 }

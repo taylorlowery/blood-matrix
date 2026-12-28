@@ -16,6 +16,7 @@ pub enum PasteTarget {
     DeviceName
     RoomFilter
     Composer
+    EmojiSearch
 }
 
 @derive(Copy, Eq)
@@ -162,6 +163,12 @@ pub enum Msg {
     StartEdit(str)
     CancelComposeMode
     SubmitComposer
+    OpenEmojiPicker(str)
+    CloseEmojiPicker
+    EmojiPickerQueryChanged(str)
+    EmojiPickerCategoryChanged(EmojiCategory)
+    SubmitEmojiPickerQuery
+    ToggleReact(str, str)
     React(str, str)
     Redact(str)
     StatusMessage(str)
@@ -247,6 +254,9 @@ pub struct AppState {
     pub room_filter: str = ""
     pub composer: str = ""
     pub compose_mode: ComposeMode = .Normal
+    pub emoji_picker_event_id: Option<str> = .None
+    pub emoji_picker_query: str = ""
+    pub emoji_picker_category: EmojiCategory = .All
     pub loading_history_rooms: Set<str> = Set.new()
     pub next_txn: u64 = 1
     pub poll_armed: bool = false
@@ -545,6 +555,46 @@ fn contains_ascii_ci(haystack: str, needle: str) -> bool {
         }
     }
     false
+}
+
+fn queue_toggle_react(mut s: AppState, event_id: str, key: str, mut actions: Vec<Action>) {
+    let .Some(sess) = s.session else { return }
+    let .Some(rid) = s.selected_room else { return }
+    let .Some(room) = s.client.rooms.get_view(rid) else { return }
+    let already_mine = false
+    let self_rx_eid: Option<str> = .None
+    match matrix_core.find_event(room, event_id) {
+        .Some(ev) => {
+            already_mine = matrix_core.has_reaction_from(ev, key, s.client.user_id)
+            self_rx_eid = matrix_core.self_reaction_event_id(ev, key, s.client.user_id)
+        }
+        .None => ()
+    }
+    if already_mine {
+        match self_rx_eid {
+            .Some(rx_eid) => {
+                let txn = alloc_txn(mut s)
+                actions.push(Action.RedactEvent {
+                    session: sess.clone()
+                    room_id: rid.clone()
+                    event_id: rx_eid
+                    txn_id: txn
+                })
+            }
+            .None => ()
+        }
+    } else {
+        let txn = alloc_txn(mut s)
+        let enc = is_room_encrypted(s, rid)
+        actions.push(Action.SendReaction {
+            session: sess.clone()
+            room_id: rid.clone()
+            txn_id: txn
+            event_id: event_id.clone()
+            key: key.clone()
+            encrypted: enc
+        })
+    }
 }
 
 pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
@@ -897,6 +947,9 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     .Composer => {
                         s.composer.push(clean)
                     }
+                    .EmojiSearch => {
+                        s.emoji_picker_query.push(clean)
+                    }
                 }
             }
         }
@@ -967,6 +1020,9 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.selected_room = .None
             s.composer = ""
             s.compose_mode = .Normal
+            s.emoji_picker_event_id = .None
+            s.emoji_picker_query = ""
+            s.emoji_picker_category = .All
             s.loading_history_rooms = Set.new()
             s.crypto_ready = false
             s.show_backup_panel = false
@@ -1130,6 +1186,9 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         .SelectRoom(room_id) => {
             s.selected_room = .Some(room_id.clone())
             s.compose_mode = .Normal
+            s.emoji_picker_event_id = .None
+            s.emoji_picker_query = ""
+            s.emoji_picker_category = .All
             s.timeline_follow_bottom = true
             s.scroll_timeline_to_bottom = true
             maybe_queue_history(mut s, room_id.clone(), false, mut actions)
@@ -1244,6 +1303,50 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                     .None => ()
                 }
             }
+        }
+        .OpenEmojiPicker(event_id) => {
+            let same = match s.emoji_picker_event_id {
+                .Some(cur) => cur == event_id
+                .None => false
+            }
+            if same {
+                s.emoji_picker_event_id = .None
+                s.emoji_picker_query = ""
+            } else {
+                s.emoji_picker_event_id = .Some(event_id)
+                s.emoji_picker_query = ""
+                s.emoji_picker_category = .All
+            }
+        }
+        .CloseEmojiPicker => {
+            s.emoji_picker_event_id = .None
+            s.emoji_picker_query = ""
+        }
+        .EmojiPickerQueryChanged(q) => {
+            s.emoji_picker_query = q
+        }
+        .EmojiPickerCategoryChanged(cat) => {
+            s.emoji_picker_category = cat
+        }
+        .SubmitEmojiPickerQuery => {
+            let q = s.emoji_picker_query.trim()
+            if !q.is_empty() {
+                match s.emoji_picker_event_id {
+                    .Some(target_eid) => {
+                        let matches = filter_emoji_catalog(s.emoji_picker_category, q)
+                        let chosen = if !matches.is_empty() {
+                            matches[0].symbol.clone()
+                        } else {
+                            q.clone()
+                        }
+                        queue_toggle_react(mut s, target_eid.clone(), chosen, mut actions)
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .ToggleReact(event_id, key) => {
+            queue_toggle_react(mut s, event_id, key, mut actions)
         }
         .React(event_id, key) => {
             match s.session {
