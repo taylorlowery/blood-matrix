@@ -30,25 +30,34 @@ fn flush_outgoing_crypto(
     session: matrix_core.Session,
     h: matrix_crypto.CryptoHandle,
 ) needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, matrix_crypto.CryptoFfi } {
-    let .Ok(reqs_json) = matrix_crypto.outgoing_requests(h) else { return }
-    let bytes = std.bytes.of_str(reqs_json)
-    let cur = std.json.Cursor.new(bytes.view_of())
-    loop {
-        let elem = cur.next_elem() ?? .None
-        let .Some(item) = elem else { break }
-        let req_id = item.str_or("id", "") ?? ""
-        let kind = item.str_or("kind", "") ?? ""
-        let method = item.str_or("method", "") ?? ""
-        let path = item.str_or("path", "") ?? ""
-        let body = item.str_or("body", "") ?? ""
-        if req_id.is_empty() || path.is_empty() {
-            continue
-        }
-        match matrix_core.live_execute_raw_request(session, method, path, body) {
-            .Ok(resp_body) => {
-                let _ = matrix_crypto.mark_request_sent(h, req_id, kind, resp_body)
+    for _ in 0..3 {
+        let .Ok(reqs_json) = matrix_crypto.outgoing_requests(h) else { return }
+        let bytes = std.bytes.of_str(reqs_json)
+        let cur = std.json.Cursor.new(bytes.view_of())
+        let sent_any = false
+        loop {
+            let elem = cur.next_elem() ?? .None
+            let .Some(item) = elem else { break }
+            let req_id = item.str_or("id", "") ?? ""
+            let kind = item.str_or("kind", "") ?? ""
+            let method = item.str_or("method", "") ?? ""
+            let path = item.str_or("path", "") ?? ""
+            let body = item.str_or("body", "") ?? ""
+            if path.is_empty() {
+                continue
             }
-            .Err(_) => ()
+            match matrix_core.live_execute_raw_request(session, method, path, body) {
+                .Ok(resp_body) => {
+                    sent_any = true
+                    if !req_id.is_empty() {
+                        let _ = matrix_crypto.mark_request_sent(h, req_id, kind, resp_body)
+                    }
+                }
+                .Err(_) => ()
+            }
+        }
+        if !sent_any {
+            return
         }
     }
 }
@@ -71,16 +80,95 @@ fn run_wire_requests(
         if kind == "keys_claim" {
             saw_claim = true
         }
-        if !req_id.is_empty() && !path.is_empty() {
+        if !path.is_empty() {
             match matrix_core.live_execute_raw_request(session, method, path, body) {
                 .Ok(resp_body) => {
-                    let _ = matrix_crypto.mark_request_sent(h, req_id, kind, resp_body)
+                    if !req_id.is_empty() {
+                        let _ = matrix_crypto.mark_request_sent(h, req_id, kind, resp_body)
+                    }
                 }
                 .Err(_) => ()
             }
         }
     }
     saw_claim
+}
+
+fn run_verification_response_requests(
+    session: matrix_core.Session,
+    h: matrix_crypto.CryptoHandle,
+    resp_json: str,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks, matrix_crypto.CryptoFfi } {
+    let bytes = std.bytes.of_str(resp_json)
+    let cur = std.json.Cursor.new(bytes.view_of())
+    let status = cur.str_or("status", "ok") ?? "ok"
+    match cur.opt_field("outgoing_requests") ?? .None {
+        .Some(rc) => {
+            let _ = run_wire_requests(session, h, rc)
+        }
+        .None => ()
+    }
+    flush_outgoing_crypto(session, h)
+    status
+}
+
+fn parse_verify_poll(json: str) -> VerifyPoll {
+    let b = std.bytes.of_str(json)
+    let c = std.json.Cursor.new(b.view_of())
+    let has_backup = c.bool_or("has_backup_key", false) ?? false
+    let active: Option<VerifyFlow> = match c.opt_field("active") ?? .None {
+        .Some(ac) => {
+            let fid = ac.str_or("flow_id", "") ?? ""
+            if fid.is_empty() {
+                .None
+            } else {
+                let stage = ac.str_or("stage", "") ?? ""
+                let we_started = ac.bool_or("we_started", false) ?? false
+                let cancel_reason = ac.str_or("cancel_reason", "") ?? ""
+                let emojis: Vec<SasEmoji> = []
+                match ac.opt_field("emojis") ?? .None {
+                    .Some(ec_in) => {
+                        let ec = ec_in
+                        loop {
+                            let el = ec.next_elem() ?? .None
+                            let .Some(item) = el else { break }
+                            let sym = item.str_or("symbol", "") ?? ""
+                            let desc = item.str_or("description", "") ?? ""
+                            if !sym.is_empty() || !desc.is_empty() {
+                                emojis.push(SasEmoji { symbol: sym, description: desc })
+                            }
+                        }
+                    }
+                    .None => ()
+                }
+                .Some(VerifyFlow {
+                    flow_id: fid
+                    stage
+                    we_started
+                    emojis
+                    cancel_reason
+                })
+            }
+        }
+        .None => .None
+    }
+    VerifyPoll {
+        has_backup_key: has_backup
+        active
+    }
+}
+
+fn emit_verify_poll(
+    h: matrix_crypto.CryptoHandle,
+    tx: view std.sync.Sink<Msg>,
+) needs { matrix_crypto.CryptoFfi } {
+    match matrix_crypto.poll_verification(h) {
+        .Ok(poll_json) => {
+            let poll = parse_verify_poll(poll_json)
+            let _ = tx.try_send(Msg.VerificationUpdated(poll))
+        }
+        .Err(_) => ()
+    }
 }
 
 fn send_encrypted_message_like(
@@ -219,6 +307,7 @@ fn execute_action(
                         slot.handle = .Some(h)
                     }
                     flush_outgoing_crypto(session, h)
+                    emit_verify_poll(h, tx)
                     .Some(Msg.CryptoReady(true, ""))
                 }
                 .Err(err) => .Some(Msg.CryptoReady(false, err))
@@ -245,6 +334,83 @@ fn execute_action(
                     }
                 }
                 .Err(err) => .Some(Msg.BackupFailed(err))
+            }
+        }
+        .ImportBackupFromGossip { session } => {
+            let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+            let .Some(h) = opt_h else { return .Some(Msg.BackupFailed("E2EE is not initialized yet.")) }
+            match matrix_core.live_fetch_backup_keys_only(session) {
+                .Ok(dl) => {
+                    match matrix_crypto.import_backup_with_stored_key(h, dl.version, dl.room_keys_json) {
+                        .Ok(res_json) => {
+                            let (imp, tot) = parse_backup_counts(res_json)
+                            .Some(Msg.BackupUnlocked(imp, tot))
+                        }
+                        .Err(err) => .Some(Msg.BackupFailed(err))
+                    }
+                }
+                .Err(err) => .Some(Msg.BackupFailed(err))
+            }
+        }
+        .StartVerification { session } => {
+            let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+            let .Some(h) = opt_h else { return .Some(Msg.VerificationFailed("E2EE is not initialized yet.")) }
+            flush_outgoing_crypto(session, h)
+            match matrix_crypto.request_self_verification(h) {
+                .Ok(j1) => {
+                    let st = run_verification_response_requests(session, h, j1)
+                    if st == "need_sync" {
+                        match matrix_crypto.request_self_verification(h) {
+                            .Ok(j2) => {
+                                let st2 = run_verification_response_requests(session, h, j2)
+                                if st2 == "need_sync" {
+                                    emit_verify_poll(h, tx)
+                                    return .Some(Msg.VerificationFailed("No other device found yet. Wait a moment and try again."))
+                                }
+                            }
+                            .Err(err) => return .Some(Msg.VerificationFailed(err))
+                        }
+                    }
+                    emit_verify_poll(h, tx)
+                    .None
+                }
+                .Err(err) => .Some(Msg.VerificationFailed(err))
+            }
+        }
+        .AcceptVerification { session, flow_id } => {
+            let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+            let .Some(h) = opt_h else { return .Some(Msg.VerificationFailed("E2EE is not initialized yet.")) }
+            match matrix_crypto.accept_verification(h, flow_id) {
+                .Ok(j) => {
+                    let _ = run_verification_response_requests(session, h, j)
+                    emit_verify_poll(h, tx)
+                    .None
+                }
+                .Err(err) => .Some(Msg.VerificationFailed(err))
+            }
+        }
+        .ConfirmVerification { session, flow_id } => {
+            let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+            let .Some(h) = opt_h else { return .Some(Msg.VerificationFailed("E2EE is not initialized yet.")) }
+            match matrix_crypto.confirm_sas(h, flow_id) {
+                .Ok(j) => {
+                    let _ = run_verification_response_requests(session, h, j)
+                    emit_verify_poll(h, tx)
+                    .None
+                }
+                .Err(err) => .Some(Msg.VerificationFailed(err))
+            }
+        }
+        .CancelVerification { session, flow_id } => {
+            let opt_h = std.sync.Shared.with_mutex(crypto) { mut slot => slot.handle }
+            let .Some(h) = opt_h else { return .Some(Msg.VerificationFailed("E2EE is not initialized yet.")) }
+            match matrix_crypto.cancel_verification(h, flow_id) {
+                .Ok(j) => {
+                    let _ = run_verification_response_requests(session, h, j)
+                    emit_verify_poll(h, tx)
+                    .None
+                }
+                .Err(err) => .Some(Msg.VerificationFailed(err))
             }
         }
         .DecryptEvents { events } => {
@@ -274,6 +440,7 @@ fn execute_action(
                         .Some(h) => {
                             let _ = matrix_crypto.receive_sync(h, body)
                             flush_outgoing_crypto(session, h)
+                            emit_verify_poll(h, tx)
                         }
                         .None => ()
                     }

@@ -374,6 +374,21 @@ pub fn fetch_joined_members(session: Session, room_id: str) -> Vec<str> needs { 
     out
 }
 
+pub fn fetch_backup_keys_only(session: Session) -> BackupKeysDownload needs { http.Call } fails { MatrixError } {
+    let ver_body = execute_raw_request(session, "GET", "/_matrix/client/v3/room_keys/version", "")?
+    let vb = std.bytes.of_str(ver_body)
+    let vc = std.json.Cursor.new(vb.view_of())
+    let version = try { vc.field("version")?.as_str()? } catch {
+        std.json.Bad { .. } => fail MatrixError.MissingField { name: "version" }
+    }
+    let v_enc = url_encode_segment(version)
+    let room_keys_json = execute_raw_request(session, "GET", "/_matrix/client/v3/room_keys/keys?version=$v_enc", "")?
+    BackupKeysDownload {
+        version
+        room_keys_json
+    }
+}
+
 pub fn fetch_backup_bundle(session: Session) -> BackupBundle needs { http.Call } fails { MatrixError } {
     let u_enc = url_encode_segment(session.user_id)
     let ver_body = execute_raw_request(session, "GET", "/_matrix/client/v3/room_keys/version", "")?

@@ -18,6 +18,12 @@ pub struct Session {
 }
 
 @derive(Eq, Show)
+pub struct BackupKeysDownload {
+    pub version: str
+    pub room_keys_json: str
+}
+
+@derive(Eq, Show)
 pub struct ReactionGroup {
     pub key: str
     pub senders: Vec<str> = []

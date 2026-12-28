@@ -18,3 +18,24 @@ test "crypto machine opens temp store and emits initial keys_upload request" {
         }
     }
 }
+
+test "poll_verification reports no backup key and no active flow on fresh store" {
+    provide { std.sys.Host, CryptoFfi } {
+        let dir = std.r#test.TempDir.with_prefix("bm_crypto_verif_")?
+        defer std.r#test.TempDir.close(move dir)?
+        let res = open(dir.path(), "@alice:example.org", "DEV1")
+        match res {
+            .Ok(h) => {
+                defer close(h)
+                match poll_verification(h) {
+                    .Ok(json) => {
+                        assert json.contains("\"has_backup_key\":false")
+                        assert json.contains("\"active\":null")
+                    }
+                    .Err(_) => assert false
+                }
+            }
+            .Err(_) => assert false
+        }
+    }
+}

@@ -10,21 +10,25 @@ use matrix_sdk_crypto::store::types::BackupDecryptionKey;
 use matrix_sdk_crypto::secret_storage::{AesHmacSha2EncryptedData, SecretStorageKey};
 use matrix_sdk_crypto::types::events::room::encrypted::EncryptedEvent;
 use matrix_sdk_crypto::types::requests::{
-    AnyIncomingResponse, AnyOutgoingRequest, OutgoingRequest, ToDeviceRequest,
+    AnyIncomingResponse, AnyOutgoingRequest, OutgoingRequest, OutgoingVerificationRequest,
+    ToDeviceRequest,
 };
 use matrix_sdk_crypto::{
     DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, OlmMachine, OlmMachineBuilder,
-    TrustRequirement,
+    SasState, TrustRequirement, UserIdentity, Verification, VerificationRequestState,
 };
 use matrix_sdk_sqlite::SqliteCryptoStore;
 use ruma::api::client::backup::get_backup_keys::v3::Response as GetBackupKeysResponse;
 use ruma::api::client::keys::claim_keys::v3::Response as KeysClaimResponse;
 use ruma::api::client::keys::get_keys::v3::Response as KeysQueryResponse;
 use ruma::api::client::keys::upload_keys::v3::Response as KeysUploadResponse;
-use ruma::api::client::keys::upload_signatures::v3::Response as SignatureUploadResponse;
+use ruma::api::client::keys::upload_signatures::v3::{
+    Request as SignatureUploadRequest, Response as SignatureUploadResponse,
+};
 use ruma::api::client::sync::sync_events::DeviceLists;
 use ruma::api::client::to_device::send_event_to_device::v3::Response as ToDeviceResponse;
 use ruma::api::{IncomingResponse, IncomingResponseExt};
+use ruma::events::key::verification::VerificationMethod;
 use ruma::events::secret::request::SecretName;
 use ruma::events::secret_storage::key::SecretStorageKeyEventContent;
 use ruma::events::{AnyToDeviceEvent, EventContentFromType};
@@ -522,53 +526,307 @@ struct SecretStorageKeyInfoWrapper {
     content: Box<serde_json::value::RawValue>,
 }
 
-fn import_backup_inner(
-    h: &CryptoHandle,
-    recovery_key: &str,
-    key_info_json: &str,
-    backup_secret_json: &str,
-    backup_version: &str,
-    room_keys_json: &str,
-) -> Result<String, String> {
-    let key_info_str = key_info_json.trim();
-    let backup_secret_str = backup_secret_json.trim();
+fn encode_outgoing_verification_request(
+    req: OutgoingVerificationRequest,
+) -> Result<Option<WireOutgoingRequest>, String> {
+    match req {
+        OutgoingVerificationRequest::ToDevice(td) => {
+            Ok(Some(serialize_to_device(&td, &td.txn_id.to_string())?))
+        }
+        OutgoingVerificationRequest::InRoom(_) => Ok(None),
+    }
+}
 
-    let backup_dec_key = if !key_info_str.is_empty() && !backup_secret_str.is_empty() {
-        let info_wrap: SecretStorageKeyInfoWrapper = serde_json::from_str(key_info_str)
-            .map_err(|e| format!("invalid secret storage key info JSON: {e}"))?;
-        let key_content = SecretStorageKeyEventContent::from_parts(&info_wrap.key_id, &info_wrap.content)
-            .map_err(|e| format!("invalid secret storage key info: {e}"))?;
-        let sss_key = SecretStorageKey::from_account_data(recovery_key.trim(), key_content)
-            .map_err(|e| format!("invalid recovery key: {e}"))?;
-        let wrapper: SecretStorageEncryptedWrapper = serde_json::from_str(backup_secret_str)
-            .map_err(|e| format!("invalid m.megolm_backup.v1 JSON: {e}"))?;
-        let enc_data = wrapper
-            .encrypted
-            .get(sss_key.key_id())
-            .ok_or_else(|| "m.megolm_backup.v1 not encrypted with default recovery key".to_string())?;
-        let secret_name = SecretName::from("m.megolm_backup.v1");
-        let plaintext = sss_key
-            .decrypt(enc_data, &secret_name)
-            .map_err(|e| format!("failed to decrypt backup secret (wrong recovery key?): {e}"))?;
-        let b64_key = std::str::from_utf8(&plaintext)
-            .map_err(|e| format!("decrypted backup key is not UTF-8: {e}"))?
-            .trim();
-        BackupDecryptionKey::from_base64(b64_key)
-            .map_err(|e| format!("invalid backup decryption key: {e}"))?
-    } else {
-        let trimmed = recovery_key.trim();
-        if let Ok(k) = BackupDecryptionKey::from_base64(trimmed) {
-            k
-        } else {
-            let decoded = B64
-                .decode(trimmed)
-                .map_err(|e| format!("could not decode backup key: {e}"))?;
-            let as_b64 = B64.encode(decoded);
-            BackupDecryptionKey::from_base64(&as_b64)
-                .map_err(|e| format!("invalid backup key bytes: {e}"))?
+fn encode_signature_upload(req: SignatureUploadRequest) -> Result<WireOutgoingRequest, String> {
+    let body = serde_json::to_string(&req.signed_keys).map_err(|e| e.to_string())?;
+    Ok(WireOutgoingRequest {
+        id: String::new(),
+        kind: "signature_upload".into(),
+        method: "POST".into(),
+        path: "/_matrix/client/v3/keys/signatures/upload".into(),
+        body,
+    })
+}
+
+fn drain_outgoing_into(h: &CryptoHandle, out: &mut Vec<WireOutgoingRequest>) -> Result<(), String> {
+    let reqs = h
+        .rt
+        .block_on(h.machine.outgoing_requests())
+        .map_err(|e| format!("outgoing_requests failed: {e}"))?;
+    for r in reqs {
+        if let Some(w) = encode_outgoing_request(r)? {
+            out.push(w);
+        }
+    }
+    Ok(())
+}
+
+fn request_self_verification_inner(h: &CryptoHandle) -> Result<String, String> {
+    let own_uid = h.machine.user_id().to_owned();
+    let methods = vec![VerificationMethod::SasV1];
+
+    let started = h.rt.block_on(async {
+        if let Some(UserIdentity::Own(own)) = h
+            .machine
+            .get_identity(&own_uid, None)
+            .await
+            .map_err(|e| format!("get_identity failed: {e}"))?
+        {
+            let (req, out_req) = own
+                .request_verification_with_methods(methods)
+                .await
+                .map_err(|e| format!("request_verification failed: {e}"))?;
+            return Ok::<_, String>(Some((req.flow_id().as_str().to_string(), out_req)));
+        }
+
+        let devices = h
+            .machine
+            .get_user_devices(&own_uid, None)
+            .await
+            .map_err(|e| format!("get_user_devices failed: {e}"))?;
+        if let Some(other) = devices.devices().find(|d| !d.is_our_own_device()) {
+            let (req, out_req) = other.request_verification_with_methods(methods);
+            return Ok(Some((req.flow_id().as_str().to_string(), out_req)));
+        }
+
+        h.machine
+            .update_tracked_users([own_uid.as_ref()])
+            .await
+            .map_err(|e| format!("update_tracked_users failed: {e}"))?;
+        Ok(None)
+    })?;
+
+    let mut outgoing = Vec::new();
+    let (status, flow_id) = match started {
+        Some((fid, out_req)) => {
+            if let Some(w) = encode_outgoing_verification_request(out_req)? {
+                outgoing.push(w);
+            }
+            ("ok", fid)
+        }
+        None => ("need_sync", String::new()),
+    };
+    drain_outgoing_into(h, &mut outgoing)?;
+
+    Ok(serde_json::json!({
+        "status": status,
+        "flow_id": flow_id,
+        "outgoing_requests": outgoing,
+    })
+    .to_string())
+}
+
+fn emojis_to_json(emojis: Option<[matrix_sdk_crypto::Emoji; 7]>) -> Vec<Value> {
+    let mut out = Vec::new();
+    if let Some(arr) = emojis {
+        for e in arr {
+            out.push(serde_json::json!({
+                "symbol": e.symbol,
+                "description": e.description,
+            }));
+        }
+    }
+    out
+}
+
+fn poll_verification_inner(h: &CryptoHandle) -> Result<String, String> {
+    let has_backup_key = h
+        .rt
+        .block_on(h.machine.backup_machine().get_backup_keys())
+        .map(|k| k.decryption_key.is_some())
+        .unwrap_or(false);
+
+    let own_uid = h.machine.user_id();
+    let reqs = h.machine.get_verification_requests(own_uid);
+
+    let chosen = reqs
+        .iter()
+        .find(|r| !r.is_done() && !r.is_cancelled())
+        .or_else(|| reqs.iter().find(|r| r.is_done()))
+        .or_else(|| reqs.iter().rev().find(|r| r.is_cancelled()));
+
+    let active = match chosen {
+        None => Value::Null,
+        Some(r) => {
+            let mut emojis = Vec::new();
+            let mut cancel_reason = String::new();
+            let stage = match r.state() {
+                VerificationRequestState::Created { .. } => "created",
+                VerificationRequestState::Requested { .. } => "requested",
+                VerificationRequestState::Ready { .. } => "ready",
+                VerificationRequestState::Transitioned {
+                    verification: Verification::SasV1(sas),
+                    ..
+                } => match sas.state() {
+                    SasState::Created { .. } => "sas_created",
+                    SasState::Started { .. } => "sas_started",
+                    SasState::Accepted { .. } => "sas_accepted",
+                    SasState::KeysExchanged { emojis: es, .. } => {
+                        emojis = emojis_to_json(es.map(|x| x.emojis).or_else(|| sas.emoji()));
+                        "emojis"
+                    }
+                    SasState::Confirmed => {
+                        emojis = emojis_to_json(sas.emoji());
+                        "confirmed"
+                    }
+                    SasState::Done { .. } => "done",
+                    SasState::Cancelled(info) => {
+                        cancel_reason = info.reason().to_string();
+                        "cancelled"
+                    }
+                },
+                VerificationRequestState::Transitioned { .. } => "sas_created",
+                VerificationRequestState::Done => "done",
+                VerificationRequestState::Cancelled(info) => {
+                    cancel_reason = info.reason().to_string();
+                    "cancelled"
+                }
+            };
+            serde_json::json!({
+                "flow_id": r.flow_id().as_str(),
+                "stage": stage,
+                "we_started": r.we_started(),
+                "emojis": emojis,
+                "cancel_reason": cancel_reason,
+            })
         }
     };
 
+    Ok(serde_json::json!({
+        "has_backup_key": has_backup_key,
+        "active": active,
+    })
+    .to_string())
+}
+
+fn accept_verification_inner(h: &CryptoHandle, flow_id: &str) -> Result<String, String> {
+    let own_uid = h.machine.user_id();
+    let mut outgoing = Vec::new();
+
+    let handled_sas = match h.machine.get_verification(own_uid, flow_id) {
+        Some(Verification::SasV1(sas)) => {
+            if matches!(sas.state(), SasState::Started { .. }) {
+                if let Some(out) = sas.accept() {
+                    if let Some(w) = encode_outgoing_verification_request(out)? {
+                        outgoing.push(w);
+                    }
+                }
+                true
+            } else {
+                false
+            }
+        }
+        _ => false,
+    };
+
+    if !handled_sas {
+        if let Some(req) = h.machine.get_verification_request(own_uid, flow_id) {
+            match req.state() {
+                VerificationRequestState::Requested { .. } => {
+                    if let Some(out) = req.accept_with_methods(vec![VerificationMethod::SasV1]) {
+                        if let Some(w) = encode_outgoing_verification_request(out)? {
+                            outgoing.push(w);
+                        }
+                    }
+                }
+                VerificationRequestState::Ready { .. } => {
+                    let started = h
+                        .rt
+                        .block_on(req.start_sas())
+                        .map_err(|e| format!("start_sas failed: {e}"))?;
+                    if let Some((_sas, out)) = started {
+                        if let Some(w) = encode_outgoing_verification_request(out)? {
+                            outgoing.push(w);
+                        }
+                    }
+                }
+                VerificationRequestState::Transitioned {
+                    verification: Verification::SasV1(sas),
+                    ..
+                } => {
+                    if matches!(sas.state(), SasState::Started { .. }) {
+                        if let Some(out) = sas.accept() {
+                            if let Some(w) = encode_outgoing_verification_request(out)? {
+                                outgoing.push(w);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    drain_outgoing_into(h, &mut outgoing)?;
+    Ok(serde_json::json!({ "outgoing_requests": outgoing }).to_string())
+}
+
+fn confirm_sas_inner(h: &CryptoHandle, flow_id: &str) -> Result<String, String> {
+    let own_uid = h.machine.user_id();
+    let sas = match h.machine.get_verification(own_uid, flow_id) {
+        Some(Verification::SasV1(sas)) => Some(sas),
+        _ => match h.machine.get_verification_request(own_uid, flow_id) {
+            Some(req) => match req.state() {
+                VerificationRequestState::Transitioned {
+                    verification: Verification::SasV1(sas),
+                    ..
+                } => Some(sas),
+                _ => None,
+            },
+            None => None,
+        },
+    };
+    let Some(sas) = sas else {
+        return Err(format!("no active SAS verification for flow_id '{flow_id}'"));
+    };
+
+    let (reqs, sig_req) = h
+        .rt
+        .block_on(sas.confirm())
+        .map_err(|e| format!("sas.confirm failed: {e}"))?;
+
+    let mut outgoing = Vec::new();
+    for r in reqs {
+        if let Some(w) = encode_outgoing_verification_request(r)? {
+            outgoing.push(w);
+        }
+    }
+    if let Some(sr) = sig_req {
+        outgoing.push(encode_signature_upload(sr)?);
+    }
+    drain_outgoing_into(h, &mut outgoing)?;
+
+    Ok(serde_json::json!({ "outgoing_requests": outgoing }).to_string())
+}
+
+fn cancel_verification_inner(h: &CryptoHandle, flow_id: &str) -> Result<String, String> {
+    let own_uid = h.machine.user_id();
+    let mut outgoing = Vec::new();
+
+    if let Some(Verification::SasV1(sas)) = h.machine.get_verification(own_uid, flow_id) {
+        if let Some(out) = sas.cancel() {
+            if let Some(w) = encode_outgoing_verification_request(out)? {
+                outgoing.push(w);
+            }
+        }
+    } else if let Some(req) = h.machine.get_verification_request(own_uid, flow_id) {
+        if let Some(out) = req.cancel() {
+            if let Some(w) = encode_outgoing_verification_request(out)? {
+                outgoing.push(w);
+            }
+        }
+    }
+
+    drain_outgoing_into(h, &mut outgoing)?;
+    Ok(serde_json::json!({ "outgoing_requests": outgoing }).to_string())
+}
+
+fn decrypt_and_import_room_keys(
+    h: &CryptoHandle,
+    backup_dec_key: BackupDecryptionKey,
+    backup_version: &str,
+    room_keys_json: &str,
+) -> Result<String, String> {
     let backup_resp: GetBackupKeysResponse = parse_ruma_resp(room_keys_json)?;
 
     let mut decrypted_map: BTreeMap<OwnedRoomId, BTreeMap<String, _>> = BTreeMap::new();
@@ -631,6 +889,71 @@ fn import_backup_inner(
         "failed": failed_sessions,
     })
     .to_string())
+}
+
+fn import_backup_with_stored_key_inner(
+    h: &CryptoHandle,
+    backup_version: &str,
+    room_keys_json: &str,
+) -> Result<String, String> {
+    let keys = h
+        .rt
+        .block_on(h.machine.backup_machine().get_backup_keys())
+        .map_err(|e| format!("get_backup_keys failed: {e}"))?;
+    let Some(dec_key) = keys.decryption_key else {
+        return Err("no gossipped backup decryption key stored yet".into());
+    };
+    decrypt_and_import_room_keys(h, dec_key, backup_version, room_keys_json)
+}
+
+fn import_backup_inner(
+    h: &CryptoHandle,
+    recovery_key: &str,
+    key_info_json: &str,
+    backup_secret_json: &str,
+    backup_version: &str,
+    room_keys_json: &str,
+) -> Result<String, String> {
+    let key_info_str = key_info_json.trim();
+    let backup_secret_str = backup_secret_json.trim();
+
+    let backup_dec_key = if !key_info_str.is_empty() && !backup_secret_str.is_empty() {
+        let info_wrap: SecretStorageKeyInfoWrapper = serde_json::from_str(key_info_str)
+            .map_err(|e| format!("invalid secret storage key info JSON: {e}"))?;
+        let key_content = SecretStorageKeyEventContent::from_parts(&info_wrap.key_id, &info_wrap.content)
+            .map_err(|e| format!("invalid secret storage key info: {e}"))?;
+        let sss_key = SecretStorageKey::from_account_data(recovery_key.trim(), key_content)
+            .map_err(|e| format!("invalid recovery key: {e}"))?;
+        let wrapper: SecretStorageEncryptedWrapper = serde_json::from_str(backup_secret_str)
+            .map_err(|e| format!("invalid m.megolm_backup.v1 JSON: {e}"))?;
+        let enc_data = wrapper
+            .encrypted
+            .get(sss_key.key_id())
+            .ok_or_else(|| "m.megolm_backup.v1 not encrypted with default recovery key".to_string())?;
+        let secret_name = SecretName::from("m.megolm_backup.v1");
+        let plaintext = sss_key
+            .decrypt(enc_data, &secret_name)
+            .map_err(|e| format!("failed to decrypt backup secret (wrong recovery key?): {e}"))?;
+        let b64_key = std::str::from_utf8(&plaintext)
+            .map_err(|e| format!("decrypted backup key is not UTF-8: {e}"))?
+            .trim();
+        BackupDecryptionKey::from_base64(b64_key)
+            .map_err(|e| format!("invalid backup decryption key: {e}"))?
+    } else {
+        let trimmed = recovery_key.trim();
+        if let Ok(k) = BackupDecryptionKey::from_base64(trimmed) {
+            k
+        } else {
+            let decoded = B64
+                .decode(trimmed)
+                .map_err(|e| format!("could not decode backup key: {e}"))?;
+            let as_b64 = B64.encode(decoded);
+            BackupDecryptionKey::from_base64(&as_b64)
+                .map_err(|e| format!("invalid backup key bytes: {e}"))?
+        }
+    };
+
+    decrypt_and_import_room_keys(h, backup_dec_key, backup_version, room_keys_json)
 }
 
 #[no_mangle]
@@ -858,6 +1181,138 @@ pub unsafe extern "C" fn bm_crypto_import_backup(
     }
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_request_self_verification(
+    handle: u64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    match request_self_verification_inner(&h) {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_poll_verification(
+    handle: u64,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    match poll_verification_inner(&h) {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_accept_verification(
+    handle: u64,
+    flow_ptr: *const u8,
+    flow_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = slice_to_str(flow_ptr, flow_len).and_then(|f| accept_verification_inner(&h, f));
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_confirm_sas(
+    handle: u64,
+    flow_ptr: *const u8,
+    flow_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = slice_to_str(flow_ptr, flow_len).and_then(|f| confirm_sas_inner(&h, f));
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_cancel_verification(
+    handle: u64,
+    flow_ptr: *const u8,
+    flow_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = slice_to_str(flow_ptr, flow_len).and_then(|f| cancel_verification_inner(&h, f));
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_import_backup_with_stored_key(
+    handle: u64,
+    ver_ptr: *const u8,
+    ver_len: usize,
+    keys_ptr: *const u8,
+    keys_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    let Some(h) = get_handle(handle) else {
+        return -1;
+    };
+    h.clear_error();
+    let res = (|| {
+        let ver = slice_to_str(ver_ptr, ver_len)?;
+        let keys = slice_to_str(keys_ptr, keys_len)?;
+        import_backup_with_stored_key_inner(&h, ver, keys)
+    })();
+    match res {
+        Ok(json) => write_out(json.as_bytes(), out_ptr, out_cap),
+        Err(e) => {
+            h.set_error(e);
+            -1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1060,5 +1515,281 @@ mod tests {
         drop(bob);
         bm_crypto_close(alice_reopened_id);
         bm_crypto_close(bob_id);
+    }
+
+    fn deliver_to_device(
+        sender: &CryptoHandle,
+        sender_uid: &str,
+        recipient: &CryptoHandle,
+        recipient_uid: &str,
+        recipient_did: &str,
+        reqs: &[Value],
+    ) {
+        let mut events = Vec::new();
+        for td in reqs {
+            if td["kind"] != "to_device" {
+                continue;
+            }
+            let path = td["path"].as_str().unwrap();
+            let ev_type = path.split('/').nth(5).unwrap();
+            let body: Value = serde_json::from_str(td["body"].as_str().unwrap()).unwrap();
+            if let Some(ev_content) = body["messages"][recipient_uid][recipient_did]
+                .as_object()
+                .or_else(|| body["messages"][recipient_uid]["*"].as_object())
+            {
+                events.push(serde_json::json!({
+                    "type": ev_type,
+                    "sender": sender_uid,
+                    "content": ev_content,
+                }));
+            }
+            let req_id = td["id"].as_str().unwrap();
+            if !req_id.is_empty() {
+                let _ = mark_request_sent_inner(sender, req_id, "to_device", "{}");
+            }
+        }
+        if !events.is_empty() {
+            let sync = serde_json::json!({
+                "next_batch": "s_verif",
+                "to_device": { "events": events },
+                "device_lists": { "changed": [], "left": [] },
+                "device_one_time_keys_count": { "signed_curve25519": 50 }
+            });
+            receive_sync_inner(recipient, &sync.to_string()).unwrap();
+        }
+    }
+
+    #[test]
+    fn two_devices_sas_emoji_verification_round_trip() {
+        let dir_a = tempfile::tempdir().unwrap();
+        let dir_b = tempfile::tempdir().unwrap();
+        let uid = "@alice:example.org";
+
+        let id_a = open_inner(dir_a.path().to_str().unwrap(), uid, "DEVA").unwrap();
+        let id_b = open_inner(dir_b.path().to_str().unwrap(), uid, "DEVB").unwrap();
+        let dev_a = get_handle(id_a).unwrap();
+        let dev_b = get_handle(id_b).unwrap();
+
+        // Upload keys for both devices.
+        let out_a: Vec<Value> =
+            serde_json::from_str(&outgoing_requests_inner(&dev_a).unwrap()).unwrap();
+        let up_a = out_a.iter().find(|r| r["kind"] == "keys_upload").unwrap();
+        let body_a: Value = serde_json::from_str(up_a["body"].as_str().unwrap()).unwrap();
+        mark_request_sent_inner(
+            &dev_a,
+            up_a["id"].as_str().unwrap(),
+            "keys_upload",
+            r#"{"one_time_key_counts":{"signed_curve25519":50}}"#,
+        )
+        .unwrap();
+
+        let out_b: Vec<Value> =
+            serde_json::from_str(&outgoing_requests_inner(&dev_b).unwrap()).unwrap();
+        let up_b = out_b.iter().find(|r| r["kind"] == "keys_upload").unwrap();
+        let body_b: Value = serde_json::from_str(up_b["body"].as_str().unwrap()).unwrap();
+        mark_request_sent_inner(
+            &dev_b,
+            up_b["id"].as_str().unwrap(),
+            "keys_upload",
+            r#"{"one_time_key_counts":{"signed_curve25519":50}}"#,
+        )
+        .unwrap();
+
+        // Both track @alice:example.org and exchange /keys/query responses.
+        let parsed_uid = UserId::parse(uid).unwrap();
+        dev_a
+            .rt
+            .block_on(dev_a.machine.update_tracked_users([parsed_uid.as_ref()]))
+            .unwrap();
+        dev_b
+            .rt
+            .block_on(dev_b.machine.update_tracked_users([parsed_uid.as_ref()]))
+            .unwrap();
+
+        let query_resp = serde_json::json!({
+            "device_keys": {
+                uid: {
+                    "DEVA": body_a["device_keys"],
+                    "DEVB": body_b["device_keys"],
+                }
+            }
+        });
+        for dev in [&dev_a, &dev_b] {
+            let qs: Vec<Value> =
+                serde_json::from_str(&outgoing_requests_inner(dev).unwrap()).unwrap();
+            for q in qs.iter().filter(|r| r["kind"] == "keys_query") {
+                mark_request_sent_inner(
+                    dev,
+                    q["id"].as_str().unwrap(),
+                    "keys_query",
+                    &query_resp.to_string(),
+                )
+                .unwrap();
+            }
+        }
+
+        // DEVA starts self verification.
+        let start_res: Value =
+            serde_json::from_str(&request_self_verification_inner(&dev_a).unwrap()).unwrap();
+        assert_eq!(start_res["status"], "ok");
+        let flow_id = start_res["flow_id"].as_str().unwrap().to_string();
+        assert!(!flow_id.is_empty());
+        deliver_to_device(
+            &dev_a,
+            uid,
+            &dev_b,
+            uid,
+            "DEVB",
+            start_res["outgoing_requests"].as_array().unwrap(),
+        );
+
+        let poll_b1: Value = serde_json::from_str(&poll_verification_inner(&dev_b).unwrap()).unwrap();
+        assert_eq!(poll_b1["has_backup_key"], false);
+        assert_eq!(poll_b1["active"]["stage"], "requested");
+
+        // DEVB accepts request.
+        let acc_b1: Value =
+            serde_json::from_str(&accept_verification_inner(&dev_b, &flow_id).unwrap()).unwrap();
+        deliver_to_device(
+            &dev_b,
+            uid,
+            &dev_a,
+            uid,
+            "DEVA",
+            acc_b1["outgoing_requests"].as_array().unwrap(),
+        );
+
+        let poll_a1: Value = serde_json::from_str(&poll_verification_inner(&dev_a).unwrap()).unwrap();
+        assert_eq!(poll_a1["active"]["stage"], "ready");
+
+        // DEVA starts SAS.
+        let acc_a1: Value =
+            serde_json::from_str(&accept_verification_inner(&dev_a, &flow_id).unwrap()).unwrap();
+        deliver_to_device(
+            &dev_a,
+            uid,
+            &dev_b,
+            uid,
+            "DEVB",
+            acc_a1["outgoing_requests"].as_array().unwrap(),
+        );
+
+        let poll_b2: Value = serde_json::from_str(&poll_verification_inner(&dev_b).unwrap()).unwrap();
+        assert_eq!(poll_b2["active"]["stage"], "sas_started");
+
+        // DEVB accepts SAS.
+        let acc_b2: Value =
+            serde_json::from_str(&accept_verification_inner(&dev_b, &flow_id).unwrap()).unwrap();
+        deliver_to_device(
+            &dev_b,
+            uid,
+            &dev_a,
+            uid,
+            "DEVA",
+            acc_b2["outgoing_requests"].as_array().unwrap(),
+        );
+
+        // Pump outgoing to_device messages until both reach emojis.
+        let mut emojis_a = None;
+        let mut emojis_b = None;
+        for _ in 0..8 {
+            let oa: Vec<Value> =
+                serde_json::from_str(&outgoing_requests_inner(&dev_a).unwrap()).unwrap();
+            deliver_to_device(&dev_a, uid, &dev_b, uid, "DEVB", &oa);
+            let ob: Vec<Value> =
+                serde_json::from_str(&outgoing_requests_inner(&dev_b).unwrap()).unwrap();
+            deliver_to_device(&dev_b, uid, &dev_a, uid, "DEVA", &ob);
+
+            let pa: Value = serde_json::from_str(&poll_verification_inner(&dev_a).unwrap()).unwrap();
+            let pb: Value = serde_json::from_str(&poll_verification_inner(&dev_b).unwrap()).unwrap();
+            if pa["active"]["stage"] == "emojis" {
+                emojis_a = Some(pa["active"]["emojis"].clone());
+            }
+            if pb["active"]["stage"] == "emojis" {
+                emojis_b = Some(pb["active"]["emojis"].clone());
+            }
+            if emojis_a.is_some() && emojis_b.is_some() {
+                break;
+            }
+        }
+
+        let ea = emojis_a.expect("DEVA never reached emojis stage");
+        let eb = emojis_b.expect("DEVB never reached emojis stage");
+        assert_eq!(ea.as_array().unwrap().len(), 7);
+        assert_eq!(ea, eb);
+
+        // Both confirm emojis match!
+        let cf_a: Value =
+            serde_json::from_str(&confirm_sas_inner(&dev_a, &flow_id).unwrap()).unwrap();
+        deliver_to_device(
+            &dev_a,
+            uid,
+            &dev_b,
+            uid,
+            "DEVB",
+            cf_a["outgoing_requests"].as_array().unwrap(),
+        );
+        let cf_b: Value =
+            serde_json::from_str(&confirm_sas_inner(&dev_b, &flow_id).unwrap()).unwrap();
+        deliver_to_device(
+            &dev_b,
+            uid,
+            &dev_a,
+            uid,
+            "DEVA",
+            cf_b["outgoing_requests"].as_array().unwrap(),
+        );
+
+        for _ in 0..4 {
+            let oa: Vec<Value> =
+                serde_json::from_str(&outgoing_requests_inner(&dev_a).unwrap()).unwrap();
+            deliver_to_device(&dev_a, uid, &dev_b, uid, "DEVB", &oa);
+            let ob: Vec<Value> =
+                serde_json::from_str(&outgoing_requests_inner(&dev_b).unwrap()).unwrap();
+            deliver_to_device(&dev_b, uid, &dev_a, uid, "DEVA", &ob);
+        }
+
+        let done_a: Value = serde_json::from_str(&poll_verification_inner(&dev_a).unwrap()).unwrap();
+        let done_b: Value = serde_json::from_str(&poll_verification_inner(&dev_b).unwrap()).unwrap();
+        assert_eq!(done_a["active"]["stage"], "done");
+        assert_eq!(done_b["active"]["stage"], "done");
+
+        drop(dev_a);
+        drop(dev_b);
+        bm_crypto_close(id_a);
+        bm_crypto_close(id_b);
+    }
+
+    #[test]
+    fn import_backup_with_stored_key_without_recovery_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = open_inner(dir.path().to_str().unwrap(), "@alice:example.org", "DEVB").unwrap();
+        let h = get_handle(id).unwrap();
+
+        let p0: Value = serde_json::from_str(&poll_verification_inner(&h).unwrap()).unwrap();
+        assert_eq!(p0["has_backup_key"], false);
+
+        // Simulate receiving a gossipped backup decryption key.
+        let key = BackupDecryptionKey::new();
+        h.rt.block_on(
+            h.machine
+                .backup_machine()
+                .save_decryption_key(Some(key), Some("1".to_string())),
+        )
+        .unwrap();
+
+        let p1: Value = serde_json::from_str(&poll_verification_inner(&h).unwrap()).unwrap();
+        assert_eq!(p1["has_backup_key"], true);
+
+        let res: Value = serde_json::from_str(
+            &import_backup_with_stored_key_inner(&h, "1", r#"{"rooms":{}}"#).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(res["imported"], 0);
+        assert_eq!(res["total"], 0);
+        assert_eq!(res["failed"], 0);
+
+        drop(h);
+        bm_crypto_close(id);
     }
 }

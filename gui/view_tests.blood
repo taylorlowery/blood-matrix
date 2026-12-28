@@ -191,3 +191,93 @@ test "sidebar backup unlock toggle and sign out button work headlessly" {
     w.input_with(mut s, .Activate { id: signout_btn }, draw, noop_on)
     assert s.screen == Screen.Login
 }
+
+test "sidebar verify button and 7-emoji verification card work headlessly" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(sample_sync()))
+    let sh = ui.FakeShell {}
+
+    // Clicking Verify Device renders cleanly without error
+    let w1 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w1.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let verify_btn = ui.key("chat_root").child("sidebar").child("verify_btn")
+    w1.input_with(mut s, .Activate { id: verify_btn }, draw, noop_on)
+    assert s.verify_error.is_none()
+
+    // Incoming requested state shows Accept button
+    let _ = reduce(mut s, .VerificationUpdated(VerifyPoll {
+        has_backup_key: false
+        active: .Some(VerifyFlow {
+            flow_id: "f_in"
+            stage: "requested"
+            we_started: false
+            emojis: []
+            cancel_reason: ""
+        })
+    }))
+    let w2 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w2.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let accept_btn = ui.key("chat_root").child("sidebar").child("verify_card").child("verify_actions").child("verify_accept_btn")
+    w2.input_with(mut s, .Activate { id: accept_btn }, draw, noop_on)
+    assert s.verify_error.is_none()
+    match s.verification {
+        .Some(vf) => assert vf.stage == "requested"
+        .None => assert false
+    }
+
+    // Emojis state displays 7 emojis and Confirm / Cancel buttons
+    let _ = reduce(mut s, .VerificationUpdated(VerifyPoll {
+        has_backup_key: false
+        active: .Some(VerifyFlow {
+            flow_id: "f_in"
+            stage: "emojis"
+            we_started: false
+            emojis: [
+                SasEmoji { symbol: "🐶", description: "Dog" }
+                SasEmoji { symbol: "🚀", description: "Rocket" }
+                SasEmoji { symbol: "🩸", description: "Drop" }
+                SasEmoji { symbol: "🍕", description: "Pizza" }
+                SasEmoji { symbol: "🌵", description: "Cactus" }
+                SasEmoji { symbol: "🎸", description: "Guitar" }
+                SasEmoji { symbol: "🌙", description: "Moon" }
+            ]
+            cancel_reason: ""
+        })
+    }))
+    let w3 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w3.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let confirm_btn = ui.key("chat_root").child("sidebar").child("verify_card").child("verify_actions").child("verify_confirm_btn")
+    w3.input_with(mut s, .Activate { id: confirm_btn }, draw, noop_on)
+    let cancel_btn = ui.key("chat_root").child("sidebar").child("verify_card").child("verify_actions").child("verify_cancel_btn")
+    w3.input_with(mut s, .Activate { id: cancel_btn }, draw, noop_on)
+    match s.verification {
+        .Some(vf) => {
+            assert vf.stage == "emojis"
+            assert vf.emojis.len() == 7
+        }
+        .None => assert false
+    }
+
+    // Done state Dismiss button clears active verification card
+    let _ = reduce(mut s, .VerificationUpdated(VerifyPoll {
+        has_backup_key: false
+        active: .Some(VerifyFlow {
+            flow_id: "f_in"
+            stage: "done"
+            we_started: false
+            emojis: []
+            cancel_reason: ""
+        })
+    }))
+    let w4 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w4.step_with(s, mut sh, ui.OutlineText {}, draw)
+    let dismiss_btn = ui.key("chat_root").child("sidebar").child("verify_card").child("verify_actions").child("verify_dismiss_btn")
+    w4.input_with(mut s, .Activate { id: dismiss_btn }, draw, noop_on)
+    assert s.verification.is_none()
+}

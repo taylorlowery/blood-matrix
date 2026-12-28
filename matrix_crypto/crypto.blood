@@ -10,6 +10,12 @@ shareable extern service CryptoFfi {
     fn decrypt_event(handle: u64, room_id: [u8], event_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_decrypt_event"
     fn encrypt_event(handle: u64, room_id: [u8], members_json: [u8], ev_type: [u8], content_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_encrypt_event"
     fn import_backup(handle: u64, recovery_key: [u8], key_info_json: [u8], backup_secret_json: [u8], backup_version: [u8], room_keys_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_import_backup"
+    fn request_self_verification(handle: u64, mut out: [u8]) -> i64 = "bm_crypto_request_self_verification"
+    fn poll_verification(handle: u64, mut out: [u8]) -> i64 = "bm_crypto_poll_verification"
+    fn accept_verification(handle: u64, flow_id: [u8], mut out: [u8]) -> i64 = "bm_crypto_accept_verification"
+    fn confirm_sas(handle: u64, flow_id: [u8], mut out: [u8]) -> i64 = "bm_crypto_confirm_sas"
+    fn cancel_verification(handle: u64, flow_id: [u8], mut out: [u8]) -> i64 = "bm_crypto_cancel_verification"
+    fn import_backup_with_stored_key(handle: u64, backup_version: [u8], room_keys_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_import_backup_with_stored_key"
 }
 
 @derive(Copy, Eq)
@@ -229,6 +235,135 @@ pub fn import_backup(
         kb.view_of(),
         mut big.items.slice_mut(0, need),
     )
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn request_self_verification(h: CryptoHandle) -> Result<str, str> needs { CryptoFfi } {
+    let cap: u64 = 8192
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.request_self_verification(h.id, mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.request_self_verification(h.id, mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn poll_verification(h: CryptoHandle) -> Result<str, str> needs { CryptoFfi } {
+    let cap: u64 = 4096
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.poll_verification(h.id, mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.poll_verification(h.id, mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn accept_verification(h: CryptoHandle, flow_id: str) -> Result<str, str> needs { CryptoFfi } {
+    let fb = std.bytes.of_str(flow_id)
+    let cap: u64 = 8192
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.accept_verification(h.id, fb.view_of(), mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.accept_verification(h.id, fb.view_of(), mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn confirm_sas(h: CryptoHandle, flow_id: str) -> Result<str, str> needs { CryptoFfi } {
+    let fb = std.bytes.of_str(flow_id)
+    let cap: u64 = 8192
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.confirm_sas(h.id, fb.view_of(), mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.confirm_sas(h.id, fb.view_of(), mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn cancel_verification(h: CryptoHandle, flow_id: str) -> Result<str, str> needs { CryptoFfi } {
+    let fb = std.bytes.of_str(flow_id)
+    let cap: u64 = 8192
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.cancel_verification(h.id, fb.view_of(), mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.cancel_verification(h.id, fb.view_of(), mut big.items.slice_mut(0, need))
+    if r2 < 0 {
+        .Err(last_err_string(h))
+    } else {
+        .Ok(read_utf8_prefix(big.view_of(), r2.to_u64()))
+    }
+}
+
+pub fn import_backup_with_stored_key(
+    h: CryptoHandle,
+    backup_version: str,
+    room_keys_json: str,
+) -> Result<str, str> needs { CryptoFfi } {
+    let vb = std.bytes.of_str(backup_version)
+    let kb = std.bytes.of_str(room_keys_json)
+    let cap: u64 = 1024
+    let b: Vec<u8> = Vec.filled(cap, 0u8)
+    let r = CryptoFfi.import_backup_with_stored_key(h.id, vb.view_of(), kb.view_of(), mut b.items.slice_mut(0, cap))
+    if r >= 0 && r.to_u64() <= cap {
+        return .Ok(read_utf8_prefix(b.view_of(), r.to_u64()))
+    }
+    if r < 0 {
+        return .Err(last_err_string(h))
+    }
+    let need = r.to_u64()
+    let big: Vec<u8> = Vec.filled(need, 0u8)
+    let r2 = CryptoFfi.import_backup_with_stored_key(h.id, vb.view_of(), kb.view_of(), mut big.items.slice_mut(0, need))
     if r2 < 0 {
         .Err(last_err_string(h))
     } else {

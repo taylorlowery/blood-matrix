@@ -30,6 +30,27 @@ pub struct EncryptedEventRef {
     pub raw_event_json: str
 }
 
+@derive(Eq)
+pub struct SasEmoji {
+    pub symbol: str
+    pub description: str
+}
+
+@derive(Eq)
+pub struct VerifyFlow {
+    pub flow_id: str
+    pub stage: str
+    pub we_started: bool
+    pub emojis: Vec<SasEmoji> = []
+    pub cancel_reason: str = ""
+}
+
+@derive(Eq)
+pub struct VerifyPoll {
+    pub has_backup_key: bool = false
+    pub active: Option<VerifyFlow> = .None
+}
+
 pub enum Msg {
     HomeserverChanged(str)
     UsernameChanged(str)
@@ -43,6 +64,13 @@ pub enum Msg {
     SubmitRecoveryKey
     BackupUnlocked(u64, u64)
     BackupFailed(str)
+    StartDeviceVerification
+    AcceptVerification(str)
+    ConfirmVerification(str)
+    CancelVerification(str)
+    DismissVerification
+    VerificationUpdated(VerifyPoll)
+    VerificationFailed(str)
     RequestPaste(PasteTarget)
     ClipboardPasted(PasteTarget, str)
     SubmitLogin
@@ -76,6 +104,11 @@ pub enum Action {
     ClearSession
     InitCrypto { session: matrix_core.Session }
     UnlockBackup { session: matrix_core.Session, recovery_key: str }
+    ImportBackupFromGossip { session: matrix_core.Session }
+    StartVerification { session: matrix_core.Session }
+    AcceptVerification { session: matrix_core.Session, flow_id: str }
+    ConfirmVerification { session: matrix_core.Session, flow_id: str }
+    CancelVerification { session: matrix_core.Session, flow_id: str }
     DecryptEvents { events: Vec<EncryptedEventRef> }
     Login { homeserver: str, username: str, password: str }
     Sync { session: matrix_core.Session, since: Option<str> }
@@ -102,6 +135,12 @@ pub struct AppState {
     pub unlocking_backup: bool = false
     pub backup_status: Option<str> = .None
     pub backup_error: Option<str> = .None
+    pub verification: Option<VerifyFlow> = .None
+    pub verify_error: Option<str> = .None
+    pub verify_in_flight: str = ""
+    pub dismissed_verify_flows: Set<str> = Set.new()
+    pub has_backup_key: bool = false
+    pub backup_auto_tried: bool = false
     pub logging_in: bool = false
     pub login_error: Option<str> = .None
     pub status_error: Option<str> = .None
@@ -389,6 +428,97 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.unlocking_backup = false
             s.backup_error = .Some(err)
         }
+        .StartDeviceVerification => {
+            match s.session {
+                .Some(sess) => {
+                    s.verify_error = .None
+                    s.verify_in_flight = ""
+                    actions.push(Action.StartVerification { session: sess.clone() })
+                }
+                .None => s.verify_error = .Some("Sign in first.")
+            }
+        }
+        .AcceptVerification(flow_id) => {
+            match s.session {
+                .Some(sess) => {
+                    s.verify_error = .None
+                    actions.push(Action.AcceptVerification { session: sess.clone(), flow_id })
+                }
+                .None => ()
+            }
+        }
+        .ConfirmVerification(flow_id) => {
+            match s.session {
+                .Some(sess) => {
+                    s.verify_error = .None
+                    actions.push(Action.ConfirmVerification { session: sess.clone(), flow_id })
+                }
+                .None => ()
+            }
+        }
+        .CancelVerification(flow_id) => {
+            match s.session {
+                .Some(sess) => {
+                    s.verify_error = .None
+                    actions.push(Action.CancelVerification { session: sess.clone(), flow_id })
+                }
+                .None => ()
+            }
+        }
+        .DismissVerification => {
+            match s.verification {
+                .Some(vf) => {
+                    let _ = s.dismissed_verify_flows.insert(vf.flow_id.clone())
+                }
+                .None => ()
+            }
+            s.verification = .None
+            s.verify_error = .None
+            s.verify_in_flight = ""
+        }
+        .VerificationUpdated(poll) => {
+            s.has_backup_key = poll.has_backup_key
+            match poll.active {
+                .Some(vf) => {
+                    let finished = vf.stage == "done" || vf.stage == "cancelled"
+                    if finished && s.dismissed_verify_flows.contains(vf.flow_id) {
+                        s.verification = .None
+                    } else {
+                        let should_auto = (vf.stage == "ready" && vf.we_started) || vf.stage == "sas_started"
+                        let key = "${vf.flow_id}:${vf.stage}"
+                        s.verification = .Some(vf.clone())
+                        s.verify_error = .None
+                        if should_auto && s.verify_in_flight != key {
+                            match s.session {
+                                .Some(sess) => {
+                                    s.verify_in_flight = key
+                                    actions.push(Action.AcceptVerification {
+                                        session: sess.clone()
+                                        flow_id: vf.flow_id.clone()
+                                    })
+                                }
+                                .None => ()
+                            }
+                        }
+                    }
+                }
+                .None => ()
+            }
+            if poll.has_backup_key && !s.backup_auto_tried && !s.unlocking_backup && s.backup_status.is_none() {
+                match s.session {
+                    .Some(sess) => {
+                        s.backup_auto_tried = true
+                        s.unlocking_backup = true
+                        s.backup_error = .None
+                        actions.push(Action.ImportBackupFromGossip { session: sess.clone() })
+                    }
+                    .None => ()
+                }
+            }
+        }
+        .VerificationFailed(err) => {
+            s.verify_error = .Some(err)
+        }
         .RequestPaste(target) => {
             actions.push(Action.ReadClipboard { target })
         }
@@ -461,6 +591,12 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.show_password = false
             s.client = matrix_core.new_client_state(sess.user_id)
             s.loading_history_rooms = Set.new()
+            s.verification = .None
+            s.verify_error = .None
+            s.verify_in_flight = ""
+            s.dismissed_verify_flows = Set.new()
+            s.has_backup_key = false
+            s.backup_auto_tried = false
             s.session = .Some(sess.clone())
             s.screen = Screen.Chat
             actions.push(Action.SaveSession { session: sess.clone(), next_batch: .None })
@@ -485,6 +621,12 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             s.recovery_key = ""
             s.backup_status = .None
             s.backup_error = .None
+            s.verification = .None
+            s.verify_error = .None
+            s.verify_in_flight = ""
+            s.dismissed_verify_flows = Set.new()
+            s.has_backup_key = false
+            s.backup_auto_tried = false
             s.status_error = .None
             actions.push(Action.ClearSession)
         }

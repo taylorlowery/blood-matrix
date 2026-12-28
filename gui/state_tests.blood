@@ -381,3 +381,157 @@ test "backup unlock panel toggles, accepts masked recovery key, and triggers Unl
     assert s.backup_status.is_some()
     assert s.recovery_key == ""
 }
+
+fn seven_test_emojis() -> Vec<SasEmoji> {
+    [
+        SasEmoji { symbol: "🐶", description: "Dog" }
+        SasEmoji { symbol: "🚀", description: "Rocket" }
+        SasEmoji { symbol: "🩸", description: "Drop" }
+        SasEmoji { symbol: "🍕", description: "Pizza" }
+        SasEmoji { symbol: "🌵", description: "Cactus" }
+        SasEmoji { symbol: "🎸", description: "Guitar" }
+        SasEmoji { symbol: "🌙", description: "Moon" }
+    ]
+}
+
+test "device verification lifecycle, auto-advance, confirm, cancel, and dismiss" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+
+    let a_start = reduce(mut s, .StartDeviceVerification)
+    assert a_start.len() == 1
+    match a_start[0] {
+        .StartVerification { .. } => ()
+        _ => assert false
+    }
+
+    // Incoming request displays without auto-accepting
+    let a_req = reduce(mut s, .VerificationUpdated(VerifyPoll {
+        has_backup_key: false
+        active: .Some(VerifyFlow {
+            flow_id: "flow_1"
+            stage: "requested"
+            we_started: false
+            emojis: []
+            cancel_reason: ""
+        })
+    }))
+    assert a_req.is_empty()
+    match s.verification {
+        .Some(vf) => {
+            assert vf.flow_id == "flow_1"
+            assert vf.stage == "requested"
+        }
+        .None => assert false
+    }
+
+    // ready (we_started: true) auto-emits AcceptVerification once
+    let ready_poll = VerifyPoll {
+        has_backup_key: false
+        active: .Some(VerifyFlow {
+            flow_id: "flow_1"
+            stage: "ready"
+            we_started: true
+            emojis: []
+            cancel_reason: ""
+        })
+    }
+    let a_r1 = reduce(mut s, .VerificationUpdated(ready_poll.clone()))
+    assert a_r1.len() == 1
+    match a_r1[0] {
+        .AcceptVerification { flow_id, .. } => assert flow_id == "flow_1"
+        _ => assert false
+    }
+    let a_r2 = reduce(mut s, .VerificationUpdated(ready_poll))
+    assert a_r2.is_empty()
+
+    // sas_started auto-emits AcceptVerification once
+    let sas_poll = VerifyPoll {
+        has_backup_key: false
+        active: .Some(VerifyFlow {
+            flow_id: "flow_1"
+            stage: "sas_started"
+            we_started: false
+            emojis: []
+            cancel_reason: ""
+        })
+    }
+    let a_s1 = reduce(mut s, .VerificationUpdated(sas_poll.clone()))
+    assert a_s1.len() == 1
+    match a_s1[0] {
+        .AcceptVerification { flow_id, .. } => assert flow_id == "flow_1"
+        _ => assert false
+    }
+    let a_s2 = reduce(mut s, .VerificationUpdated(sas_poll))
+    assert a_s2.is_empty()
+
+    // 7 emojis displayed; Confirm and Cancel emit matching actions
+    let _ = reduce(mut s, .VerificationUpdated(VerifyPoll {
+        has_backup_key: false
+        active: .Some(VerifyFlow {
+            flow_id: "flow_1"
+            stage: "emojis"
+            we_started: true
+            emojis: seven_test_emojis()
+            cancel_reason: ""
+        })
+    }))
+    match s.verification {
+        .Some(vf) => assert vf.emojis.len() == 7
+        .None => assert false
+    }
+
+    let a_cf = reduce(mut s, .ConfirmVerification("flow_1"))
+    assert a_cf.len() == 1
+    match a_cf[0] {
+        .ConfirmVerification { flow_id, .. } => assert flow_id == "flow_1"
+        _ => assert false
+    }
+
+    let a_cx = reduce(mut s, .CancelVerification("flow_1"))
+    assert a_cx.len() == 1
+    match a_cx[0] {
+        .CancelVerification { flow_id, .. } => assert flow_id == "flow_1"
+        _ => assert false
+    }
+
+    // Dismissing a finished flow hides it from subsequent polls
+    let done_poll = VerifyPoll {
+        has_backup_key: false
+        active: .Some(VerifyFlow {
+            flow_id: "flow_1"
+            stage: "done"
+            we_started: true
+            emojis: []
+            cancel_reason: ""
+        })
+    }
+    let _ = reduce(mut s, .VerificationUpdated(done_poll.clone()))
+    let _ = reduce(mut s, .DismissVerification)
+    assert s.verification.is_none()
+    let _ = reduce(mut s, .VerificationUpdated(done_poll))
+    assert s.verification.is_none()
+}
+
+test "gossipped backup key automatically triggers ImportBackupFromGossip once" {
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(test_session()))
+
+    let poll = VerifyPoll {
+        has_backup_key: true
+        active: .None
+    }
+    let a1 = reduce(mut s, .VerificationUpdated(poll.clone()))
+    assert s.has_backup_key
+    assert s.backup_auto_tried
+    assert s.unlocking_backup
+    assert a1.len() == 1
+    match a1[0] {
+        .ImportBackupFromGossip { .. } => ()
+        _ => assert false
+    }
+
+    // Subsequent poll does not trigger a second import
+    let a2 = reduce(mut s, .VerificationUpdated(poll))
+    assert a2.is_empty()
+}

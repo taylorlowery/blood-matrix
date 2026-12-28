@@ -133,6 +133,16 @@ pub fn live_fetch_joined_members(session: Session, room_id: str) -> Result<Vec<s
     }
 }
 
+pub fn live_fetch_backup_keys_only(session: Session) -> Result<BackupKeysDownload, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
+    provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
+        let res = try { fetch_backup_keys_only(session)? }
+        match res {
+            .Ok(dl) => .Ok(dl)
+            .Err(e) => .Err(error_message(e))
+        }
+    }
+}
+
 pub fn live_fetch_backup_bundle(session: Session) -> Result<BackupBundle, str> needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks } {
     provide { http.DnsLookup, http.Client.Live, http.Call.FromClient } {
         let res = try { fetch_backup_bundle(session)? }

@@ -287,3 +287,25 @@ test "fetch_backup_bundle loads SSSS metadata, backup version, and room keys" {
         assert b.room_keys_json.contains("rooms")
     }
 }
+
+test "fetch_backup_keys_only fetches version and room keys without SSSS account data" {
+    let cfg = http.ClientStubConfig.empty()
+    provide { http.Client.Stub(move cfg), http.Call.FromClient } {
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/room_keys/version",
+            200u16,
+            r#"{"version":"12"}"#,
+        )
+        http.ClientStubCtrl.on_get(
+            "/_matrix/client/v3/room_keys/keys",
+            200u16,
+            r#"{"rooms":{"!r:example.org":{"sessions":{}}}}"#,
+        )
+        let dl = fetch_backup_keys_only(sample_session())?
+        assert dl.version == "12"
+        assert dl.room_keys_json.contains("!r:example.org")
+        let reqs = http.ClientStubCtrl.requests()
+        assert reqs.len() == 2
+        assert reqs[1].url == "https://hs.example.org/_matrix/client/v3/room_keys/keys?version=12"
+    }
+}
