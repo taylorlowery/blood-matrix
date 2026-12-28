@@ -1,0 +1,82 @@
+namespace gui
+
+fn sample_room_with_bob() -> matrix_core.RoomState {
+    let r = matrix_core.RoomState { room_id: "!r:example.org" }
+    r.member_names.insert("@bob:example.org", "Bob")
+    r
+}
+
+test "parse_message_line extracts inline emoji and extract_message_emojis deduplicates" {
+    let room = sample_room_with_bob()
+    let toks = parse_message_line("Should I? 🤔", room)
+    assert toks.len() == 2
+    assert toks[0] == InlineToken.Text("Should I? ")
+    assert toks[1] == InlineToken.Emoji("🤔")
+
+    let ems = extract_message_emojis("Should I? 🤔🤔 and 🔥")
+    assert ems.len() == 2
+    assert ems[0] == "🤔"
+    assert ems[1] == "🔥"
+}
+
+test "parse_message_line formats markdown matrix.to mentions and percent-encoded URLs" {
+    let room = sample_room_with_bob()
+    let msg = "Do you have a Lamy EMR pen? [kephren](https://matrix.to/#/@kephren:nosteponsnek.chat) [tater](https://matrix.to/#/@tater:nosteponsnek.chat)"
+    let toks = parse_message_line(msg, room)
+    assert toks.len() == 4
+    assert toks[0] == InlineToken.Text("Do you have a Lamy EMR pen? ")
+    assert toks[1] == InlineToken.Mention { label: "@kephren", target: "@kephren:nosteponsnek.chat" }
+    assert toks[2] == InlineToken.Text(" ")
+    assert toks[3] == InlineToken.Mention { label: "@tater", target: "@tater:nosteponsnek.chat" }
+
+    let enc = "[kephren](https://matrix.to/#/%40kephren%3Anosteponsnek.chat?via=nosteponsnek.chat)"
+    let etoks = parse_message_line(enc, room)
+    assert etoks.len() == 1
+    assert etoks[0] == InlineToken.Mention { label: "@kephren", target: "@kephren:nosteponsnek.chat" }
+}
+
+test "parse_message_line resolves bare matrix.to URL via room member display name" {
+    let room = sample_room_with_bob()
+    let toks = parse_message_line("hey https://matrix.to/#/@bob:example.org!", room)
+    assert toks.len() == 3
+    assert toks[0] == InlineToken.Text("hey ")
+    assert toks[1] == InlineToken.Mention { label: "@Bob", target: "@bob:example.org" }
+    assert toks[2] == InlineToken.Text("!")
+}
+
+test "parse_message_line preserves multi-codepoint emoji clusters" {
+    let room = sample_room_with_bob()
+    let toks = parse_message_line("❤️👍🏽🤦‍♂️🇺🇸", room)
+    assert toks.len() == 4
+    assert toks[0] == InlineToken.Emoji("❤️")
+    assert toks[1] == InlineToken.Emoji("👍🏽")
+    assert toks[2] == InlineToken.Emoji("🤦‍♂️")
+    assert toks[3] == InlineToken.Emoji("🇺🇸")
+}
+
+test "is_jumbo_emoji_message detects emoji-only messages up to 5 emojis" {
+    assert is_jumbo_emoji_message("🔥🔥")
+    assert is_jumbo_emoji_message("  🤔  ")
+    assert !is_jumbo_emoji_message("Should I? 🤔")
+    assert !is_jumbo_emoji_message("🔥🔥🔥🔥🔥🔥")
+    assert !is_jumbo_emoji_message("")
+}
+
+test "strip_reply_fallback removes Matrix quote prefix only when has_reply is true" {
+    let raw = "> <@bob:example.org> old message\n> line 2\n\nreal reply"
+    assert strip_reply_fallback(raw, true) == "real reply"
+    assert strip_reply_fallback(raw, false) == raw
+    assert strip_reply_fallback("plain text", true) == "plain text"
+}
+
+test "wrap_rich_tokens wraps long prose with mentions and merges adjacent words" {
+    let room = sample_room_with_bob()
+    let msg = "Do you have a Lamy EMR pen? [kephren](https://matrix.to/#/@kephren:nosteponsnek.chat) [tater](https://matrix.to/#/@tater:nosteponsnek.chat)"
+    let toks = parse_message_line(msg, room)
+    let wrapped = wrap_rich_tokens(toks, 240.0, 8.0, 18.0)
+    assert wrapped.len() >= 2
+    match wrapped[0].tokens[0] {
+        .Text(t) => assert t.contains(" ")
+        _ => assert false
+    }
+}

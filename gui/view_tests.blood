@@ -367,3 +367,58 @@ test "emoji picker opens from message actions, switches category, taps emoji til
     w3.input_with(mut s, .Activate { id: rx_add_btn }, draw, noop_on)
     assert s.emoji_picker_event_id == .Some(r"$m1")
 }
+
+test "rich message view renders inline emojis and mention pills headlessly" {
+    let rich_sync = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!r:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.name", "content": {"name": "Rich"}}
+              ]
+            },
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$em1",
+                  "type": "m.room.message",
+                  "sender": "@tater:nosteponsnek.chat",
+                  "origin_server_ts": 100,
+                  "content": {"msgtype": "m.text", "body": "Should I? 🤔"}
+                },
+                {
+                  "event_id": "$mn1",
+                  "type": "m.room.message",
+                  "sender": "@rednoodlehead:nosteponsnek.chat",
+                  "origin_server_ts": 101,
+                  "content": {
+                    "msgtype": "m.text",
+                    "body": "Do you have a Lamy EMR pen? [kephren](https://matrix.to/#/@kephren:nosteponsnek.chat) [tater](https://matrix.to/#/@tater:nosteponsnek.chat)"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@tater:nosteponsnek.chat"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(rich_sync))
+    let _ = s.emoji_images.insert("🤔", ui.ImageId.none())
+
+    let w = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let sh = ui.FakeShell {}
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let btn = ui.key("chat_root").child("main_pane").child("timeline").child(r"msg_$mn1").child("mcol").child("actions").child("react_picker_btn")
+    w.input_with(mut s, .Activate { id: btn }, draw, noop_on)
+    assert s.emoji_picker_event_id == .Some(r"$mn1")
+}

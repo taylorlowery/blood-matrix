@@ -1,0 +1,554 @@
+namespace gui
+
+@derive(Eq)
+pub enum InlineToken {
+    Text(str)
+    Emoji(str)
+    Mention { label: str, target: str }
+}
+
+@derive(Eq)
+pub struct RichLine {
+    pub tokens: Vec<InlineToken>
+}
+
+pub fn strip_reply_fallback(body: str, has_reply: bool) -> str {
+    if !has_reply {
+        return body.clone()
+    }
+    let lines = body.split("\n")
+    if lines.is_empty() {
+        return body.clone()
+    }
+    let first = lines[0]
+    if first != ">" && !first.starts_with("> ") {
+        return body.clone()
+    }
+    let idx: u64 = 0
+    while idx < lines.len() && (lines[idx] == ">" || lines[idx].starts_with("> ")) {
+        idx += 1
+    }
+    if idx < lines.len() && lines[idx].is_empty() {
+        idx += 1
+    }
+    if idx >= lines.len() {
+        return body.clone()
+    }
+    let rest: Vec<str> = []
+    for i in idx..lines.len() {
+        rest.push(lines[i].clone())
+    }
+    std.text.join(rest, "\n")
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        .Some(b - '0')
+    } else if b >= 'a' && b <= 'f' {
+        .Some(b - 'a' + 10u8)
+    } else if b >= 'A' && b <= 'F' {
+        .Some(b - 'A' + 10u8)
+    } else {
+        .None
+    }
+}
+
+fn percent_decode_str(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            match (hex_val(s.byte(i + 1)), hex_val(s.byte(i + 2))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4) | lo)
+                    i += 3
+                    continue
+                }
+                _ => ()
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? s.clone()
+}
+
+fn strip_query(s: str) -> str {
+    let pos = try { s.find("?")? } catch {
+        NotFound { .. } => return s.clone()
+    }
+    s[0..pos].clone()
+}
+
+fn is_url_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+fn is_trailing_url_punct(b: u8) -> bool {
+    b == '.' || b == ',' || b == '!' || b == '?' || b == ')' || b == ']' || b == ';'
+}
+
+fn matrix_to_prefix_len(s: str, pos: u64) -> Option<u64> {
+    let tail = s[pos..s.len()]
+    if tail.starts_with("https://matrix.to/#/") {
+        .Some(20)
+    } else if tail.starts_with("http://matrix.to/#/") {
+        .Some(19)
+    } else {
+        .None
+    }
+}
+
+fn format_mention_label(raw_label: str, target: str, room: matrix_core.RoomState) -> str {
+    let clean_label = raw_label.trim()
+    if target.starts_with("@") {
+        if !clean_label.is_empty() {
+            if clean_label.starts_with("@") {
+                clean_label.clone()
+            } else {
+                "@$clean_label"
+            }
+        } else {
+            let resolved = matrix_core.sender_display_name(room, target)
+            if resolved == target {
+                let colon = try { target.find(":")? } catch {
+                    NotFound { .. } => return target.clone()
+                }
+                target[0..colon].clone()
+            } else if resolved.starts_with("@") {
+                resolved
+            } else {
+                "@$resolved"
+            }
+        }
+    } else if target.starts_with("#") {
+        if !clean_label.is_empty() {
+            if clean_label.starts_with("#") {
+                clean_label.clone()
+            } else {
+                "#$clean_label"
+            }
+        } else {
+            target.clone()
+        }
+    } else {
+        if !clean_label.is_empty() {
+            clean_label.clone()
+        } else {
+            target.clone()
+        }
+    }
+}
+
+fn match_markdown_mention(line: str, pos: u64, room: matrix_core.RoomState) -> Option<(u64, InlineToken)> {
+    if pos >= line.len() || line.byte(pos) != '[' {
+        return .None
+    }
+    let sep = try { line.find_from("](", pos + 1)? } catch {
+        NotFound { .. } => return .None
+    }
+    let url_start = sep + 2
+    let .Some(plen) = matrix_to_prefix_len(line, url_start) else { return .None }
+    let close = try { line.find_from(")", url_start + plen)? } catch {
+        NotFound { .. } => return .None
+    }
+    let raw_label = line[(pos + 1)..sep].clone()
+    let raw_target = line[(url_start + plen)..close].clone()
+    let decoded_target = percent_decode_str(strip_query(raw_target))
+    if decoded_target.is_empty() {
+        return .None
+    }
+    let label = format_mention_label(raw_label, decoded_target, room)
+    .Some((close + 1, InlineToken.Mention { label, target: decoded_target }))
+}
+
+fn match_bare_mention(line: str, pos: u64, room: matrix_core.RoomState) -> Option<(u64, InlineToken)> {
+    let .Some(plen) = matrix_to_prefix_len(line, pos) else { return .None }
+    let end = pos + plen
+    while end < line.len() && !is_url_ws(line.byte(end)) {
+        end += 1
+    }
+    while end > pos + plen && is_trailing_url_punct(line.byte(end - 1)) {
+        end -= 1
+    }
+    if end <= pos + plen {
+        return .None
+    }
+    let raw_target = line[(pos + plen)..end].clone()
+    let decoded_target = percent_decode_str(strip_query(raw_target))
+    if decoded_target.is_empty() {
+        return .None
+    }
+    let label = format_mention_label("", decoded_target, room)
+    .Some((end, InlineToken.Mention { label, target: decoded_target }))
+}
+
+fn is_emoji_base(cp: u32) -> bool {
+    (cp >= 0x1F000u32 && cp <= 0x1FAFFu32) ||
+    (cp >= 0x2600u32 && cp <= 0x27BFu32) ||
+    cp == 0x203Cu32 || cp == 0x2049u32 || cp == 0x2122u32 || cp == 0x2139u32 ||
+    (cp >= 0x2194u32 && cp <= 0x2199u32) || (cp >= 0x21A9u32 && cp <= 0x21AAu32) ||
+    (cp >= 0x231Au32 && cp <= 0x231Bu32) || cp == 0x2328u32 || cp == 0x23CFu32 ||
+    (cp >= 0x23E9u32 && cp <= 0x23F3u32) || (cp >= 0x23F8u32 && cp <= 0x23FAu32) ||
+    cp == 0x25AAu32 || cp == 0x25ABu32 || cp == 0x25B6u32 || cp == 0x25C0u32 ||
+    (cp >= 0x25FBu32 && cp <= 0x25FEu32) ||
+    cp == 0x2934u32 || cp == 0x2935u32 ||
+    (cp >= 0x2B05u32 && cp <= 0x2B07u32) || cp == 0x2B1Bu32 || cp == 0x2B1Cu32 ||
+    cp == 0x2B50u32 || cp == 0x2B55u32 ||
+    cp == 0x3030u32 || cp == 0x303Du32 || cp == 0x3297u32 || cp == 0x3299u32
+}
+
+fn is_skin_tone(cp: u32) -> bool {
+    cp >= 0x1F3FBu32 && cp <= 0x1F3FFu32
+}
+
+fn is_regional_indicator(cp: u32) -> bool {
+    cp >= 0x1F1E6u32 && cp <= 0x1F1FFu32
+}
+
+fn is_keycap_base(cp: u32) -> bool {
+    (cp >= 0x30u32 && cp <= 0x39u32) || cp == 0x23u32 || cp == 0x2Au32
+}
+
+fn is_tag_char(cp: u32) -> bool {
+    cp >= 0xE0020u32 && cp <= 0xE007Fu32
+}
+
+fn decode_at(s: str, pos: u64) -> Option<(u32, u64)> {
+    if pos >= s.len() || !s.is_char_boundary(pos) {
+        return .None
+    }
+    let dec = std.text.decode_char(s, pos)
+    let step = if dec.len > 0 { dec.len } else { 1 }
+    if pos + step > s.len() {
+        return .None
+    }
+    let cp: u32 = dec.c
+    .Some((cp, step))
+}
+
+fn match_emoji_cluster(s: str, pos: u64) -> Option<u64> {
+    let .Some((cp, step)) = decode_at(s, pos) else { return .None }
+
+    // Keycap sequences: [0-9#*] [FE0F]? 20E3
+    if is_keycap_base(cp) {
+        let cur = pos + step
+        match decode_at(s, cur) {
+            .Some((c1, l1)) => {
+                if c1 == 0xFE0Fu32 {
+                    cur += l1
+                    match decode_at(s, cur) {
+                        .Some((c2, l2)) => {
+                            if c2 == 0x20E3u32 {
+                                return .Some(cur + l2)
+                            }
+                        }
+                        .None => ()
+                    }
+                } else if c1 == 0x20E3u32 {
+                    return .Some(cur + l1)
+                }
+            }
+            .None => ()
+        }
+        return .None
+    }
+
+    if !is_emoji_base(cp) {
+        return .None
+    }
+
+    let cur = pos + step
+
+    // Explicit text presentation selector keeps glyph as text.
+    match decode_at(s, cur) {
+        .Some((c_next, _)) => {
+            if c_next == 0xFE0Eu32 {
+                return .None
+            }
+        }
+        .None => ()
+    }
+
+    // Regional indicator flag pairs
+    if is_regional_indicator(cp) {
+        match decode_at(s, cur) {
+            .Some((c2, l2)) => {
+                if is_regional_indicator(c2) {
+                    cur += l2
+                }
+            }
+            .None => ()
+        }
+    }
+
+    // Optional FE0F, skin tone, and tag characters
+    loop {
+        match decode_at(s, cur) {
+            .Some((c_mod, l_mod)) => {
+                if c_mod == 0xFE0Fu32 || is_skin_tone(c_mod) || is_tag_char(c_mod) {
+                    cur += l_mod
+                    continue
+                }
+                break
+            }
+            .None => break
+        }
+    }
+
+    // Zero-width joiner (ZWJ) sequences
+    loop {
+        match decode_at(s, cur) {
+            .Some((c_zwj, l_zwj)) => {
+                if c_zwj != 0x200Du32 {
+                    break
+                }
+                match decode_at(s, cur + l_zwj) {
+                    .Some((_, l_part)) => {
+                        cur = cur + l_zwj + l_part
+                        loop {
+                            match decode_at(s, cur) {
+                                .Some((c_mod, l_mod)) => {
+                                    if c_mod == 0xFE0Fu32 || is_skin_tone(c_mod) {
+                                        cur += l_mod
+                                        continue
+                                    }
+                                    break
+                                }
+                                .None => break
+                            }
+                        }
+                    }
+                    .None => break
+                }
+            }
+            .None => break
+        }
+    }
+
+    .Some(cur)
+}
+
+pub fn parse_message_line(line: str, room: matrix_core.RoomState) -> Vec<InlineToken> {
+    let tokens: Vec<InlineToken> = []
+    let buf = ""
+    let pos: u64 = 0
+    while pos < line.len() {
+        if line.byte(pos) == '[' {
+            match match_markdown_mention(line, pos, room) {
+                .Some((next_pos, tok)) => {
+                    if !buf.is_empty() {
+                        tokens.push(InlineToken.Text(buf))
+                        buf = ""
+                    }
+                    tokens.push(move tok)
+                    pos = next_pos
+                    continue
+                }
+                .None => ()
+            }
+        }
+        if line.byte(pos) == 'h' {
+            match match_bare_mention(line, pos, room) {
+                .Some((next_pos, tok)) => {
+                    if !buf.is_empty() {
+                        tokens.push(InlineToken.Text(buf))
+                        buf = ""
+                    }
+                    tokens.push(move tok)
+                    pos = next_pos
+                    continue
+                }
+                .None => ()
+            }
+        }
+        match match_emoji_cluster(line, pos) {
+            .Some(next_pos) => {
+                if !buf.is_empty() {
+                    tokens.push(InlineToken.Text(buf))
+                    buf = ""
+                }
+                tokens.push(InlineToken.Emoji(line[pos..next_pos].clone()))
+                pos = next_pos
+                continue
+            }
+            .None => ()
+        }
+        match decode_at(line, pos) {
+            .Some((_, step)) => {
+                buf.push(line[pos..(pos + step)])
+                pos += step
+            }
+            .None => {
+                pos += 1
+            }
+        }
+    }
+    if !buf.is_empty() {
+        tokens.push(InlineToken.Text(buf))
+    }
+    tokens
+}
+
+pub fn is_jumbo_emoji_message(body: str) -> bool {
+    let trimmed = body.trim()
+    if trimmed.is_empty() {
+        return false
+    }
+    let emoji_count: u64 = 0
+    let pos: u64 = 0
+    while pos < trimmed.len() {
+        match match_emoji_cluster(trimmed, pos) {
+            .Some(next_pos) => {
+                emoji_count += 1
+                if emoji_count > 5 {
+                    return false
+                }
+                pos = next_pos
+                continue
+            }
+            .None => ()
+        }
+        let b = trimmed.byte(pos)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            pos += 1
+        } else {
+            return false
+        }
+    }
+    emoji_count >= 1 && emoji_count <= 5
+}
+
+pub fn extract_message_emojis(body: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let pos: u64 = 0
+    while pos < body.len() {
+        match match_emoji_cluster(body, pos) {
+            .Some(next_pos) => {
+                let sym = body[pos..next_pos].clone()
+                if !seen.contains(sym) {
+                    let _ = seen.insert(sym.clone())
+                    out.push(sym)
+                }
+                pos = next_pos
+                continue
+            }
+            .None => ()
+        }
+        match decode_at(body, pos) {
+            .Some((_, step)) => pos += step
+            .None => pos += 1
+        }
+    }
+    out
+}
+
+pub fn clean_plain_preview(body: str, room: matrix_core.RoomState) -> str {
+    let lines = body.split("\n")
+    let out_lines: Vec<str> = []
+    for line in lines {
+        let toks = parse_message_line(line, room)
+        let s = ""
+        for tok in toks {
+            match tok {
+                .Text(t) => s.push(t)
+                .Emoji(sym) => s.push(sym)
+                .Mention { label, .. } => s.push(label)
+            }
+        }
+        out_lines.push(s)
+    }
+    std.text.join(out_lines, "\n")
+}
+
+fn push_wrapped_item(
+    mut lines: Vec<RichLine>,
+    mut cur: Vec<InlineToken>,
+    mut cur_w: f32,
+    move tok: InlineToken,
+    tok_w: f32,
+    is_word: bool,
+    max_w: f32,
+    char_w: f32,
+    gap: f32,
+) {
+    let can_merge = if is_word && !cur.is_empty() {
+        match cur[cur.len() - 1] {
+            .Text(_) => true
+            _ => false
+        }
+    } else {
+        false
+    }
+    let add_w = if cur.is_empty() {
+        tok_w
+    } else if can_merge {
+        char_w + tok_w
+    } else {
+        gap + tok_w
+    }
+    if !cur.is_empty() && cur_w + add_w > max_w {
+        lines.push(RichLine { tokens: move cur })
+        cur = []
+        cur_w = 0.0
+        can_merge = false
+        add_w = tok_w
+    }
+    if can_merge {
+        let last_idx = cur.len() - 1
+        let prev = match cur[last_idx].clone() {
+            .Text(t) => t
+            _ => ""
+        }
+        let next_word = match tok {
+            .Text(w) => w
+            _ => ""
+        }
+        cur[last_idx] = InlineToken.Text("$prev $next_word")
+    } else {
+        cur.push(move tok)
+    }
+    cur_w += add_w
+}
+
+pub fn wrap_rich_tokens(tokens: Vec<InlineToken>, max_w: f32, char_w: f32, emoji_w: f32) -> Vec<RichLine> {
+    if tokens.len() == 1 {
+        match tokens[0] {
+            .Text(_) => return [RichLine { tokens: tokens.clone() }]
+            _ => ()
+        }
+    }
+    let eff_max = if max_w > 40.0 { max_w } else { 240.0 }
+    let gap: f32 = 4.0
+    let lines: Vec<RichLine> = []
+    let cur: Vec<InlineToken> = []
+    let cur_w: f32 = 0.0
+
+    for tok in tokens {
+        match tok {
+            .Text(t) => {
+                let words = t.split(" ")
+                for w in words {
+                    if !w.is_empty() {
+                        let ww = w.len().to_f32() * char_w
+                        push_wrapped_item(mut lines, mut cur, mut cur_w, .Text(w.clone()), ww, true, eff_max, char_w, gap)
+                    }
+                }
+            }
+            .Emoji(sym) => {
+                push_wrapped_item(mut lines, mut cur, mut cur_w, .Emoji(sym.clone()), emoji_w, false, eff_max, char_w, gap)
+            }
+            .Mention { label, target } => {
+                let mw = label.len().to_f32() * char_w + 18.0
+                push_wrapped_item(mut lines, mut cur, mut cur_w, .Mention { label: label.clone(), target: target.clone() }, mw, false, eff_max, char_w, gap)
+            }
+        }
+    }
+
+    if !cur.is_empty() {
+        lines.push(RichLine { tokens: move cur })
+    }
+    lines
+}

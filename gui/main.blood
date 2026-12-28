@@ -637,6 +637,14 @@ fn ensure_room_reaction_emojis(
                 missing.push(g.key.clone())
             }
         }
+        if !ev.redacted && !ev.encrypted && !ev.body.is_empty() {
+            for sym in extract_message_emojis(ev.body) {
+                if !tried.contains(sym) {
+                    let _ = tried.insert(sym.clone())
+                    missing.push(sym.clone())
+                }
+            }
+        }
     }
     for key in missing {
         match matrix_crypto.raster_emoji(key, 48u32) {

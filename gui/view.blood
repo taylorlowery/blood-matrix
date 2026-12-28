@@ -705,6 +705,100 @@ fn blood_emoji_badge(
     }
 }
 
+fn draw_mention_pill(
+    mut v: ui.View<Msg>,
+    key: str,
+    label: str,
+    is_self: bool,
+    p: BloodPalette,
+) {
+    if is_self {
+        blood_badge(mut v, key, label, p.crimson, p.bone_text, p.crimson_hover)
+    } else {
+        blood_badge(mut v, key, label, p.surface_selected, p.scarlet_text, p.border_accent)
+    }
+}
+
+fn draw_rich_text(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    room: matrix_core.RoomState,
+    self_id: str,
+    emoji_images: Map<str, ui.ImageId>,
+    body_st: ui.StyleId,
+    font_pt: f32,
+    jumbo: bool,
+    p: BloodPalette,
+) {
+    let vp_w = v.vp().w
+    let avail_w = if vp_w > 580.0 { vp_w - 400.0 } else { 240.0 }
+    let char_w = font_pt * 0.57
+    let em_sz: f32 = if jumbo { 28.0 } else { font_pt + 4.0 }
+    let lines = text.split("\n")
+
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        let li: u64 = 0
+        for line in lines {
+            if line.is_empty() {
+                v.spacer("sp_$li", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: 6.0 })
+            } else {
+                let raw_tokens = parse_message_line(line, room)
+                let single_text: Option<str> = if raw_tokens.len() == 1 {
+                    match raw_tokens[0] {
+                        .Text(t) => .Some(t.clone())
+                        _ => .None
+                    }
+                } else {
+                    .None
+                }
+                match single_text {
+                    .Some(t) => v.text("ln_$li", t, body_st)
+                    .None => {
+                        let wrapped = wrap_rich_tokens(raw_tokens, avail_w, char_w, em_sz)
+                        let wi: u64 = 0
+                        for wl in wrapped {
+                            let wl_single: Option<str> = if wl.tokens.len() == 1 {
+                                match wl.tokens[0] {
+                                    .Text(t) => .Some(t.clone())
+                                    _ => .None
+                                }
+                            } else {
+                                .None
+                            }
+                            match wl_single {
+                                .Some(t) => v.text("ln_${li}_${wi}", t, body_st)
+                                .None => {
+                                    v.row("rl_${li}_${wi}", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                                        let si: u64 = 0
+                                        for tok in wl.tokens {
+                                            match tok {
+                                                .Text(t) => v.text("seg_$si", t, body_st)
+                                                .Emoji(sym) => {
+                                                    match emoji_images.get_view(sym) {
+                                                        .Some(img_id) => v.image("em_$si", ui.Size { w: em_sz, h: em_sz }, img_id)
+                                                        .None => v.text("em_$si", sym, body_st)
+                                                    }
+                                                }
+                                                .Mention { label, target } => {
+                                                    draw_mention_pill(mut v, "mn_$si", label, target == self_id, p)
+                                                }
+                                            }
+                                            si += 1
+                                        }
+                                    }
+                                }
+                            }
+                            wi += 1
+                        }
+                    }
+                }
+            }
+            li += 1
+        }
+    }
+}
+
 fn draw_message(
     room: matrix_core.RoomState,
     ev: matrix_core.TimelineEvent,
@@ -778,11 +872,18 @@ fn draw_message(
             match ev.reply_to_event_id {
                 .Some(parent_id) => {
                     let snippet = match matrix_core.find_event(room, parent_id) {
-                        .Some(parent) => if parent.redacted { "[deleted message]" } else if parent.encrypted { "[encrypted message]" } else { "${matrix_core.sender_display_name(room, parent.sender)}: ${parent.body}" }
+                        .Some(parent) => if parent.redacted {
+                            "[deleted message]"
+                        } else if parent.encrypted {
+                            "[encrypted message]"
+                        } else {
+                            let pbody = clean_plain_preview(strip_reply_fallback(parent.body, parent.reply_to_event_id.is_some()), room)
+                            "${matrix_core.sender_display_name(room, parent.sender)}: $pbody"
+                        }
                         .None => "In reply to $parent_id"
                     }
                     v.row("reply_quote", ui.Box { style: reply_st }) { mut v =>
-                        v.text("reply_txt", snippet, muted_st)
+                        draw_rich_text(mut v, "reply_txt", snippet, room, self_id, emoji_images, muted_st, 12.0, false, p)
                     }
                 }
                 .None => ()
@@ -809,7 +910,9 @@ fn draw_message(
                     }
                 }
             } else {
-                v.text("body", ev.body, body_st)
+                let clean_body = strip_reply_fallback(ev.body, ev.reply_to_event_id.is_some())
+                let jumbo = is_jumbo_emoji_message(clean_body)
+                draw_rich_text(mut v, "body", clean_body, room, self_id, emoji_images, body_st, 14.0, jumbo, p)
             }
 
             if !ev.reactions.is_empty() {
