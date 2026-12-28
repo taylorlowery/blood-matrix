@@ -39,3 +39,39 @@ test "poll_verification reports no backup key and no active flow on fresh store"
         }
     }
 }
+
+test "raster_emoji decodes NotoColorEmoji glyphs for single and FE0F emojis" {
+    provide { CryptoFfi } {
+        let corn = raster_emoji("🌽", 48u32)
+        match corn {
+            .Some(rgba) => {
+                assert rgba.len() == 48 * 48 * 4
+                let nonzero = false
+                for i in 0..(48 * 48) {
+                    if rgba[i * 4 + 3] > 0u8 {
+                        nonzero = true
+                        break
+                    }
+                }
+                assert nonzero
+            }
+            .None => assert false
+        }
+
+        let cloud = raster_emoji("☁️", 48u32)
+        match cloud {
+            .Some(rgba) => {
+                assert rgba.len() == 48 * 48 * 4
+                let nonzero = false
+                for i in 0..(48 * 48) {
+                    if rgba[i * 4 + 3] > 0u8 {
+                        nonzero = true
+                        break
+                    }
+                }
+                assert nonzero
+            }
+            .None => assert false
+        }
+    }
+}

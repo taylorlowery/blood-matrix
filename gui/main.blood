@@ -549,6 +549,23 @@ fn worker_loop(
     }
 }
 
+fn preload_emoji_images(
+    mut sh: ui.Window,
+    mut state: AppState,
+) needs { ui.WindowHost, matrix_crypto.CryptoFfi } {
+    for sym in sas_and_ui_emojis() {
+        match matrix_crypto.raster_emoji(sym, 48u32) {
+            .Some(rgba) => {
+                let img = sh.upload_image(rgba.view_of(), 48u64, 48u64)
+                if img != ui.ImageId.none() {
+                    let _ = state.emoji_images.insert(sym.clone(), img)
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
 pub fn main() -> u8 {
     provide {
         ui.WindowHost
@@ -596,35 +613,44 @@ pub fn main() -> u8 {
                 worker_loop(sync_ch, res_sink_b, paths.clone(), crypto_b)
             }
 
-            exit_code = ui.run("BLOOD // Matrix", 1120.0, 740.0, start_state, draw) { mut s, move msg, move cmds =>
-                let dispatched = false
-                match msg {
-                    .PollWorker => {
-                        s.poll_armed = false
-                        loop {
-                            match res_ch.try_recv() {
-                                .Ok(ev) => {
-                                    let more = reduce(mut s, move ev)
-                                    if dispatch_actions(more, act_sink, sync_sink) {
-                                        dispatched = true
+            let sh = ui.Window.open(1120.0, 740.0, "BLOOD // Matrix", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
+            if !sh.is_open() {
+                exit_code = 2u8
+            } else {
+                defer sh.close()
+                preload_emoji_images(mut sh, mut start_state)
+                let scene = ui.Scene.new<Msg>(1120.0, 740.0)
+                sh.run_with(mut scene, mut start_state, 16u64, draw) { mut s, move msg, move cmds =>
+                    let dispatched = false
+                    match msg {
+                        .PollWorker => {
+                            s.poll_armed = false
+                            loop {
+                                match res_ch.try_recv() {
+                                    .Ok(ev) => {
+                                        let more = reduce(mut s, move ev)
+                                        if dispatch_actions(more, act_sink, sync_sink) {
+                                            dispatched = true
+                                        }
                                     }
+                                    .Err(_) => break
                                 }
-                                .Err(_) => break
+                            }
+                        }
+                        other => {
+                            let actions = reduce(mut s, move other)
+                            if dispatch_actions(actions, act_sink, sync_sink) {
+                                dispatched = true
                             }
                         }
                     }
-                    other => {
-                        let actions = reduce(mut s, move other)
-                        if dispatch_actions(actions, act_sink, sync_sink) {
-                            dispatched = true
-                        }
+                    if !s.poll_armed && (dispatched || s.logging_in || s.screen == Screen.Chat) {
+                        s.poll_armed = true
+                        cmds.after(std.time.millis(50), .PollWorker)
                     }
+                    move cmds
                 }
-                if !s.poll_armed && (dispatched || s.logging_in || s.screen == Screen.Chat) {
-                    s.poll_armed = true
-                    cmds.after(std.time.millis(50), .PollWorker)
-                }
-                move cmds
+                exit_code = 0u8
             }
 
             // Ensure startup session load result is polled even before the first user click.

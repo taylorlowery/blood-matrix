@@ -535,3 +535,14 @@ test "gossipped backup key automatically triggers ImportBackupFromGossip once" {
     let a2 = reduce(mut s, .VerificationUpdated(poll))
     assert a2.is_empty()
 }
+
+test "sas_and_ui_emojis includes all 64 SAS emojis plus blood drop" {
+    let list = sas_and_ui_emojis()
+    assert list.len() == 65
+    assert list.contains("🌽")
+    assert list.contains("☁️")
+    assert list.contains("🔒")
+    assert list.contains("👍")
+    assert list.contains("❤️")
+    assert list.contains("🩸")
+}

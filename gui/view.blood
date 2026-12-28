@@ -325,8 +325,16 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
                         v.col("emoji_list", ui.Box { gap: 3.0 }) { mut v =>
                             let idx: u64 = 0
                             for em in vf.emojis {
-                                v.row("emoji_$idx", ui.Box { align: .Center, gap: 6.0, style: emoji_row_st }) { mut v =>
-                                    v.text("txt", "${em.symbol}  ${em.description}", emoji_txt_st)
+                                v.row("emoji_$idx", ui.Box { align: .Center, gap: 10.0, style: emoji_row_st }) { mut v =>
+                                    match s.emoji_images.get_view(em.symbol) {
+                                        .Some(img_id) => {
+                                            v.image("ico", ui.Size { w: 24.0, h: 24.0 }, img_id)
+                                            v.text("txt", em.description, emoji_txt_st)
+                                        }
+                                        .None => {
+                                            v.text("txt", "${em.symbol}  ${em.description}", emoji_txt_st)
+                                        }
+                                    }
                                 }
                                 idx += 1
                             }
@@ -445,10 +453,44 @@ fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
     }
 }
 
+fn blood_emoji_badge(
+    mut v: ui.View<Msg>,
+    key: str,
+    emoji_images: Map<str, ui.ImageId>,
+    emoji: str,
+    label: str,
+    icon_size: f32,
+    bg: ui.Color,
+    fg: ui.Color,
+    border: ui.Color,
+) {
+    let pill_st = v.style(ui.Style {
+        bg: .Some(bg)
+        border: .Some(border)
+        border_w: 1.0
+        radius: 10.0
+        pad: ui.Insets.xy(7.0, 2.0)
+    })
+    let txt_st = v.style(ui.Style {
+        color: .Some(fg)
+        font: ui.Font { size_pt: 11.0 }
+    })
+    v.row(key, ui.Box { align: .Center, gap: 4.0, style: pill_st }) { mut v =>
+        match emoji_images.get_view(emoji) {
+            .Some(img_id) => {
+                v.image("ico", ui.Size { w: icon_size, h: icon_size }, img_id)
+                v.text("lbl", label, txt_st)
+            }
+            .None => v.text("lbl", "$emoji $label", txt_st)
+        }
+    }
+}
+
 fn draw_message(
     room: matrix_core.RoomState,
     ev: matrix_core.TimelineEvent,
     self_id: str,
+    emoji_images: Map<str, ui.ImageId>,
     mut v: ui.View<Msg>,
 ) {
     let p = blood_palette()
@@ -485,7 +527,7 @@ fn draw_message(
         v.row("hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
             v.text("sender", ev.sender, sender_st)
             if ev.encrypted {
-                blood_badge(mut v, "enc_pill", "🔒 E2EE", p.chip_bg, p.scarlet_text, p.border_accent)
+                blood_emoji_badge(mut v, "enc_pill", emoji_images, "🔒", "E2EE", 12.0, p.chip_bg, p.scarlet_text, p.border_accent)
             }
             if ev.edited {
                 v.text("edited", "(edited)", muted_st)
@@ -508,7 +550,7 @@ fn draw_message(
         if ev.redacted {
             v.text("body", "[Message deleted]", muted_st)
         } else if ev.encrypted {
-            v.text("body", "🔒 Encrypted message (verify device in sidebar to decrypt)", muted_st)
+            v.text("body", "Encrypted message (verify device in sidebar to decrypt)", muted_st)
         } else {
             v.text("body", ev.body, body_st)
         }
@@ -517,7 +559,7 @@ fn draw_message(
             v.row("reactions", ui.Box { gap: 6.0 }) { mut v =>
                 for g in ev.reactions {
                     let count = g.senders.len()
-                    blood_badge(mut v, "rx_${g.key}", "${g.key} $count", p.chip_bg, p.bone_text, p.border_accent)
+                    blood_emoji_badge(mut v, "rx_${g.key}", emoji_images, g.key, "$count", 14.0, p.chip_bg, p.bone_text, p.border_accent)
                 }
             }
         }
@@ -602,7 +644,7 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                             v.row("room_title_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                                 v.text("room_name", name, title_st)
                                 if room.is_encrypted {
-                                    blood_badge(mut v, "hdr_e2ee", "🔒 ENCRYPTED", p.chip_bg, p.scarlet_text, p.border_accent)
+                                    blood_emoji_badge(mut v, "hdr_e2ee", s.emoji_images, "🔒", "ENCRYPTED", 13.0, p.chip_bg, p.scarlet_text, p.border_accent)
                                 }
                             }
                             if !room.topic.is_empty() {
@@ -620,7 +662,7 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                                 v.text("empty_tl", "No messages loaded yet.", muted_st)
                             }
                             for ev in room.timeline {
-                                draw_message(room, ev, s.client.user_id, mut v)
+                                draw_message(room, ev, s.client.user_id, s.emoji_images, mut v)
                             }
                         }
 
@@ -638,11 +680,11 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
 
                         if room.is_encrypted {
                             let e2ee_msg = if s.backup_status.is_some() {
-                                "🔒 End-to-end encrypted"
+                                "End-to-end encrypted"
                             } else if s.crypto_ready {
-                                "🔒 End-to-end encrypted — click Verify Device in sidebar for history"
+                                "End-to-end encrypted — click Verify Device in sidebar for history"
                             } else {
-                                "🔒 Initializing E2EE..."
+                                "Initializing E2EE..."
                             }
                             v.text("e2ee_note", e2ee_msg, muted_st)
                         }

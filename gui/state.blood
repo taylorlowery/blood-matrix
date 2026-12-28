@@ -141,6 +141,7 @@ pub struct AppState {
     pub dismissed_verify_flows: Set<str> = Set.new()
     pub has_backup_key: bool = false
     pub backup_auto_tried: bool = false
+    pub emoji_images: Map<str, ui.ImageId> = Map.new()
     pub logging_in: bool = false
     pub login_error: Option<str> = .None
     pub status_error: Option<str> = .None
@@ -157,6 +158,20 @@ pub struct AppState {
 
 pub fn initial_state() -> AppState {
     AppState {}
+}
+
+pub fn sas_and_ui_emojis() -> Vec<str> {
+    [
+        "🐶", "🐱", "🦁", "🐎", "🦄", "🐷", "🐘", "🐰",
+        "🐼", "🐓", "🐧", "🐢", "🐟", "🐙", "🦋", "🌷",
+        "🌳", "🌵", "🍄", "🌏", "🌙", "☁️", "🔥", "🍌",
+        "🍎", "🍓", "🌽", "🍕", "🎂", "❤️", "😀", "🤖",
+        "🎩", "👓", "🔧", "🎅", "👍", "☂️", "⌛", "⏰",
+        "🎁", "💡", "📕", "✏️", "📎", "✂️", "🔒", "🔑",
+        "🔨", "☎️", "🏁", "🚂", "🚲", "✈️", "🚀", "🏆",
+        "⚽", "🎸", "🎺", "🔔", "⚓", "🎧", "📁", "📌",
+        "🩸",
+    ]
 }
 
 fn split_utf8_chars(s: str) -> Vec<str> {
