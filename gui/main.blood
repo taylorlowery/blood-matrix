@@ -428,6 +428,25 @@ fn execute_action(
             }
             .None
         }
+        .FetchMedia { session, mxc_url, file_json } => {
+            let url = mxc_url.clone()
+            let raw = match matrix_core.live_download_media(session, url) {
+                .Ok(b) => b
+                .Err(_) => return .Some(Msg.MediaFailed(url))
+            }
+            let plain = if !file_json.is_empty() {
+                match matrix_crypto.decrypt_attachment(raw.view_of(), file_json) {
+                    .Ok(p) => p
+                    .Err(_) => return .Some(Msg.MediaFailed(url))
+                }
+            } else {
+                raw
+            }
+            match matrix_crypto.decode_image_rgba(plain.view_of(), 460u32, 340u32) {
+                .Ok(dec) => .Some(Msg.MediaDecoded(url, dec.width, dec.height, move dec.rgba))
+                .Err(_) => .Some(Msg.MediaFailed(url))
+            }
+        }
         .Login { homeserver, username, password } => {
             match matrix_core.live_login(homeserver, username, password) {
                 .Ok(sess) => .Some(Msg.LoginSucceeded(sess))
@@ -522,12 +541,14 @@ fn dispatch_actions(
     actions: Vec<Action>,
     act_sink: view std.sync.Sink<Action>,
     sync_sink: view std.sync.Sink<Action>,
+    media_sink: view std.sync.Sink<Action>,
 ) -> bool {
     let any = false
     for act in actions {
         any = true
         match act {
             .Sync { .. } => { let _ = sync_sink.try_send(act.clone()) }
+            .FetchMedia { .. } => { let _ = media_sink.try_send(act.clone()) }
             _ => { let _ = act_sink.try_send(act.clone()) }
         }
     }
@@ -554,8 +575,12 @@ fn worker_loop(
 fn preload_emoji_images(
     mut sh: ui.Window,
     mut state: AppState,
+    mut tried: Set<str>,
 ) needs { ui.WindowHost, matrix_crypto.CryptoFfi } {
-    for sym in sas_and_ui_emojis() {
+    let preload = sas_and_ui_emojis()
+    preload.push("😂")
+    for sym in preload {
+        let _ = tried.insert(sym.clone())
         match matrix_crypto.raster_emoji(sym, 48u32) {
             .Some(rgba) => {
                 let img = sh.upload_image(rgba.view_of(), 48u64, 48u64)
@@ -565,6 +590,63 @@ fn preload_emoji_images(
             }
             .None => ()
         }
+    }
+}
+
+fn ensure_room_reaction_emojis(
+    mut sh: ui.Window,
+    mut state: AppState,
+    mut tried: Set<str>,
+) -> bool needs { ui.WindowHost, matrix_crypto.CryptoFfi } {
+    let .Some(rid) = state.selected_room else { return false }
+    let .Some(room) = state.client.rooms.get_view(rid) else { return false }
+    let added = false
+    let missing: Vec<str> = []
+    for ev in room.timeline {
+        for g in ev.reactions {
+            if !tried.contains(g.key) {
+                let _ = tried.insert(g.key.clone())
+                missing.push(g.key.clone())
+            }
+        }
+    }
+    for key in missing {
+        match matrix_crypto.raster_emoji(key, 48u32) {
+            .Some(rgba) => {
+                let img = sh.upload_image(rgba.view_of(), 48u64, 48u64)
+                if img != ui.ImageId.none() {
+                    let _ = state.emoji_images.insert(key.clone(), img)
+                    added = true
+                }
+            }
+            .None => ()
+        }
+    }
+    added
+}
+
+fn scroll_timeline_to_bottom_now(
+    mut scene: ui.Scene<Msg>,
+    mut state: AppState,
+    mut sh: ui.Window,
+) -> Option<ui.engine.FrameKind> needs { ui.WindowHost } {
+    let tl_id = ui.key("chat_root").child("main_pane").child("timeline")
+    let .Some(r) = scene.rect_of(tl_id) else { return .None }
+    let cx = r.x + r.w * 0.5
+    let cy = r.y + r.h * 0.5
+    match scene.scroll_range(cx, cy) {
+        .Some(sr) => {
+            if sr.most > 0.0 {
+                let dy = sr.most + 2000.0
+                scene.input_with(mut state, ui.Input.Wheel { x: cx, y: cy, dy }, draw) { mut _s, move _msg, move cmds =>
+                    move cmds
+                }
+                .Some(scene.step_host_with(state, mut sh, draw))
+            } else {
+                .None
+            }
+        }
+        .None => .None
     }
 }
 
@@ -587,22 +669,26 @@ pub fn main() -> u8 {
         let crypto_shared = std.sync.Shared.new_mutex(CryptoSlot {})
         let crypto_a = crypto_shared.share()
         let crypto_b = crypto_shared.share()
+        let crypto_c = crypto_shared.share()
 
         let act_ch = std.sync.Channel.unbounded<Action>()
         let sync_ch = std.sync.Channel.unbounded<Action>()
+        let media_ch = std.sync.Channel.unbounded<Action>()
         let res_ch = std.sync.Channel.unbounded<Msg>()
 
         let act_sink = act_ch.sink()
         let sync_sink = sync_ch.sink()
+        let media_sink = media_ch.sink()
         let res_sink_a = res_ch.sink()
         let res_sink_b = res_sink_a.share()
+        let res_sink_c = res_sink_a.share()
 
         // Restore persisted session synchronously before opening the window (zero login flash).
         let start_state = initial_state()
         match matrix_core.live_store_load_session(paths.db_path) {
             .Ok(opt) => {
                 let boot_actions = reduce(mut start_state, .SavedSessionLoaded(opt))
-                let _ = dispatch_actions(boot_actions, act_sink, sync_sink)
+                let _ = dispatch_actions(boot_actions, act_sink, sync_sink, media_sink)
             }
             .Err(_) => ()
         }
@@ -614,13 +700,17 @@ pub fn main() -> u8 {
             let sync_worker = fork {
                 worker_loop(sync_ch, res_sink_b, paths.clone(), crypto_b)
             }
+            let media_worker = fork {
+                worker_loop(media_ch, res_sink_c, paths.clone(), crypto_c)
+            }
 
             let sh = ui.Window.open(1120.0, 740.0, "BLOOD // Matrix", ui.tokens.Theme.Dark, ui.SurfaceMode.Standard {})
             if !sh.is_open() {
                 exit_code = 2u8
             } else {
                 defer sh.close()
-                preload_emoji_images(mut sh, mut start_state)
+                let tried_emojis: Set<str> = Set.new()
+                preload_emoji_images(mut sh, mut start_state, mut tried_emojis)
                 let scene = ui.Scene.new<Msg>(1120.0, 740.0)
                 let empty_ev = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
                 let ev_buf: Vec<ui.engine.HostEvent> = Vec.filled(64, empty_ev)
@@ -631,27 +721,62 @@ pub fn main() -> u8 {
                 loop {
                     let alive = sh.poll_inputs_with(32u64, mut ev_buf.items.slice_mut(0, 64), mut scene, mut start_state, ui.OutlineText {}, draw) { mut s, move msg, move cmds =>
                         let actions = reduce(mut s, move msg)
-                        let _ = dispatch_actions(actions, act_sink, sync_sink)
+                        let _ = dispatch_actions(actions, act_sink, sync_sink, media_sink)
                         move cmds
                     }
                     if !alive {
                         break
+                    }
+                    if !start_state.scroll_timeline_to_bottom && start_state.screen == Screen.Chat {
+                        let tl_id = ui.key("chat_root").child("main_pane").child("timeline")
+                        match scene.rect_of(tl_id) {
+                            .Some(r) => {
+                                match scene.scroll_range(r.x + r.w * 0.5, r.y + r.h * 0.5) {
+                                    .Some(sr) => {
+                                        start_state.timeline_follow_bottom = scene.scroll_of(tl_id) + 24.0 >= sr.most
+                                    }
+                                    .None => ()
+                                }
+                            }
+                            .None => ()
+                        }
                     }
                     let got_any = false
                     loop {
                         match res_ch.try_recv() {
                             .Ok(ev) => {
                                 got_any = true
-                                let more = reduce(mut start_state, move ev)
-                                let _ = dispatch_actions(more, act_sink, sync_sink)
+                                let follow_msg = match move ev {
+                                    .MediaDecoded(url, w, h, rgba) => {
+                                        let img = sh.upload_image(rgba.view_of(), w.to_u64(), h.to_u64())
+                                        if img != ui.ImageId.none() {
+                                            Msg.MediaUploaded(url, w.to_f32(), h.to_f32(), img)
+                                        } else {
+                                            Msg.MediaFailed(url)
+                                        }
+                                    }
+                                    other => move other
+                                }
+                                let more = reduce(mut start_state, move follow_msg)
+                                let _ = dispatch_actions(more, act_sink, sync_sink, media_sink)
                             }
                             .Err(_) => break
                         }
+                    }
+                    if ensure_room_reaction_emojis(mut sh, mut start_state, mut tried_emojis) {
+                        got_any = true
                     }
                     if got_any {
                         scene.invalidate()
                     }
                     let kind = scene.step_host_with(start_state, mut sh, draw)
+                    if start_state.scroll_timeline_to_bottom {
+                        start_state.scroll_timeline_to_bottom = false
+                        match scroll_timeline_to_bottom_now(mut scene, mut start_state, mut sh) {
+                            .Some(k2) => kind = k2
+                            .None => ()
+                        }
+                    }
                     if !(kind is ui.engine.FrameKind.Idle) || sh.has_pending_submit() {
                         let _ = sh.present(mut scene, kind, scene.wants_frame())
                     }
@@ -662,7 +787,9 @@ pub fn main() -> u8 {
             // Ensure startup session load result is polled even before the first user click.
             act_ch.close()
             sync_ch.close()
+            media_ch.close()
             res_ch.close()
+            std.tasks.Task.cancel(move media_worker)
             std.tasks.Task.cancel(move sync_worker)
             std.tasks.Task.cancel(move act_worker)
         }
@@ -676,14 +803,18 @@ pub fn main() -> u8 {
                 .None => ()
             }
         }
+        std.sync.Shared.release_mutex(move crypto_c)
         std.sync.Shared.release_mutex(move crypto_b)
         std.sync.Shared.release_mutex(move crypto_a)
         std.sync.Shared.release_mutex(move crypto_shared)
+        std.sync.Sink.release(move res_sink_c)
         std.sync.Sink.release(move res_sink_b)
         std.sync.Sink.release(move res_sink_a)
+        std.sync.Sink.release(move media_sink)
         std.sync.Sink.release(move sync_sink)
         std.sync.Sink.release(move act_sink)
         std.sync.Channel.release(move res_ch)
+        std.sync.Channel.release(move media_ch)
         std.sync.Channel.release(move sync_ch)
         std.sync.Channel.release(move act_ch)
         exit_code

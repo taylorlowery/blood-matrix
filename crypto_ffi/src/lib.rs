@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::slice;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -14,8 +15,9 @@ use matrix_sdk_crypto::types::requests::{
     ToDeviceRequest,
 };
 use matrix_sdk_crypto::{
-    DecryptionSettings, EncryptionSettings, EncryptionSyncChanges, OlmMachine, OlmMachineBuilder,
-    SasState, TrustRequirement, UserIdentity, Verification, VerificationRequestState,
+    AttachmentDecryptor, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges,
+    MediaEncryptionInfo, OlmMachine, OlmMachineBuilder, SasState, TrustRequirement, UserIdentity,
+    Verification, VerificationRequestState,
 };
 use matrix_sdk_sqlite::SqliteCryptoStore;
 use ruma::api::client::backup::get_backup_keys::v3::Response as GetBackupKeysResponse;
@@ -1336,6 +1338,42 @@ pub unsafe extern "C" fn bm_crypto_cancel_verification(
     }
 }
 
+fn decrypt_attachment_inner(ciphertext: &[u8], file_json: &str) -> Result<Vec<u8>, String> {
+    let info: MediaEncryptionInfo = serde_json::from_str(file_json)
+        .map_err(|e| format!("invalid encrypted file JSON: {e}"))?;
+    let mut cursor = Cursor::new(ciphertext);
+    let mut dec = AttachmentDecryptor::new(&mut cursor, info)
+        .map_err(|e| format!("decryptor init failed: {e}"))?;
+    let mut plain = Vec::new();
+    dec.read_to_end(&mut plain)
+        .map_err(|e| format!("attachment decrypt failed: {e}"))?;
+    Ok(plain)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn bm_crypto_decrypt_attachment(
+    ct_ptr: *const u8,
+    ct_len: usize,
+    file_ptr: *const u8,
+    file_len: usize,
+    out_ptr: *mut u8,
+    out_cap: usize,
+) -> i64 {
+    if ct_len > 0 && ct_ptr.is_null() {
+        return -1;
+    }
+    let ct = if ct_len == 0 {
+        &[]
+    } else {
+        slice::from_raw_parts(ct_ptr, ct_len)
+    };
+    let res = slice_to_str(file_ptr, file_len).and_then(|f| decrypt_attachment_inner(ct, f));
+    match res {
+        Ok(plain) => write_out(&plain, out_ptr, out_cap),
+        Err(_) => -1,
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn bm_crypto_import_backup_with_stored_key(
     handle: u64,
@@ -1902,5 +1940,21 @@ mod tests {
 
         drop(h);
         bm_crypto_close(id);
+    }
+
+    #[test]
+    fn encrypt_and_decrypt_attachment_round_trip() {
+        use matrix_sdk_crypto::AttachmentEncryptor;
+        let sample = b"blood-matrix-secret-png-bytes";
+        let mut reader = Cursor::new(&sample[..]);
+        let mut enc = AttachmentEncryptor::new(&mut reader);
+        let mut ct = Vec::new();
+        enc.read_to_end(&mut ct).unwrap();
+        let info = enc.finish();
+        let mut info_val = serde_json::to_value(&info).unwrap();
+        info_val["url"] = serde_json::json!("mxc://example.org/abc123");
+        let file_json = serde_json::to_string(&info_val).unwrap();
+        let plain = decrypt_attachment_inner(&ct, &file_json).unwrap();
+        assert_eq!(plain, sample);
     }
 }

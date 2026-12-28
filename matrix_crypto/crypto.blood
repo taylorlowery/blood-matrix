@@ -17,6 +17,14 @@ shareable extern service CryptoFfi {
     fn cancel_verification(handle: u64, flow_id: [u8], mut out: [u8]) -> i64 = "bm_crypto_cancel_verification"
     fn import_backup_with_stored_key(handle: u64, backup_version: [u8], room_keys_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_import_backup_with_stored_key"
     fn raster_emoji_utf8(utf8: [u8], target_size: u32, mut out: [u8]) -> i64 = "bm_crypto_raster_emoji_utf8"
+    fn decrypt_attachment(ct: [u8], file_json: [u8], mut out: [u8]) -> i64 = "bm_crypto_decrypt_attachment"
+    fn decode_image_rgba(data: [u8], max_w: u32, max_h: u32, mut out_dims: [u32], mut out_rgba: [u8]) -> i64 = "bm_crypto_decode_image_rgba"
+}
+
+pub struct DecodedImage {
+    pub width: u32
+    pub height: u32
+    pub rgba: Vec<u8>
 }
 
 @derive(Copy, Eq)
@@ -384,5 +392,46 @@ pub fn raster_emoji(symbol: str, target_size: u32) -> Option<Vec<u8>> needs { Cr
         .Some(move buf)
     } else {
         .None
+    }
+}
+
+pub fn decrypt_attachment(ciphertext: [u8], file_json: str) -> Result<Vec<u8>, str> needs { CryptoFfi } {
+    let fb = std.bytes.of_str(file_json)
+    let empty: Vec<u8> = []
+    let need_i = CryptoFfi.decrypt_attachment(ciphertext, fb.view_of(), mut empty.items.slice_mut(0, 0))
+    if need_i < 0 {
+        return .Err("attachment decrypt failed")
+    }
+    let need = need_i.to_u64()
+    if need == 0 {
+        return .Ok([])
+    }
+    let buf: Vec<u8> = Vec.filled(need, 0u8)
+    let got = CryptoFfi.decrypt_attachment(ciphertext, fb.view_of(), mut buf.items.slice_mut(0, need))
+    if got < 0 {
+        .Err("attachment decrypt failed")
+    } else {
+        .Ok(move buf)
+    }
+}
+
+pub fn decode_image_rgba(data: [u8], max_w: u32, max_h: u32) -> Result<DecodedImage, str> needs { CryptoFfi } {
+    let dims: Vec<u32> = Vec.filled(2, 0u32)
+    let empty: Vec<u8> = []
+    let need_i = CryptoFfi.decode_image_rgba(data, max_w, max_h, mut dims.items.slice_mut(0, 2), mut empty.items.slice_mut(0, 0))
+    if need_i <= 0 {
+        return .Err("unsupported or corrupt image")
+    }
+    let need = need_i.to_u64()
+    let buf: Vec<u8> = Vec.filled(need, 0u8)
+    let got = CryptoFfi.decode_image_rgba(data, max_w, max_h, mut dims.items.slice_mut(0, 2), mut buf.items.slice_mut(0, need))
+    if got != need_i {
+        .Err("image decode failed")
+    } else {
+        .Ok(DecodedImage {
+            width: dims[0]
+            height: dims[1]
+            rgba: move buf
+        })
     }
 }

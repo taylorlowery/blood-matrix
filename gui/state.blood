@@ -52,6 +52,13 @@ pub struct VerifyPoll {
     pub active: Option<VerifyFlow> = .None
 }
 
+@derive(Copy, Eq)
+pub struct MediaImageRef {
+    pub width: f32
+    pub height: f32
+    pub image: ui.ImageId
+}
+
 pub enum Msg {
     HomeserverChanged(str)
     UsernameChanged(str)
@@ -83,6 +90,9 @@ pub enum Msg {
     SyncApplied(str)
     SyncFailed(str)
     EventDecrypted(str, str, str)
+    MediaDecoded(str, u32, u32, Vec<u8>)
+    MediaUploaded(str, f32, f32, ui.ImageId)
+    MediaFailed(str)
     HistoryLoaded(str, str)
     HistoryFailed(str, str)
     LoadOlderMessages
@@ -111,6 +121,7 @@ pub enum Action {
     ConfirmVerification { session: matrix_core.Session, flow_id: str }
     CancelVerification { session: matrix_core.Session, flow_id: str }
     DecryptEvents { events: Vec<EncryptedEventRef> }
+    FetchMedia { session: matrix_core.Session, mxc_url: str, file_json: str }
     Login { homeserver: str, username: str, password: str }
     Sync { session: matrix_core.Session, since: Option<str> }
     FetchHistory { session: matrix_core.Session, room_id: str, from_token: Option<str> }
@@ -144,6 +155,11 @@ pub struct AppState {
     pub device_verified: bool = false
     pub backup_auto_tried: bool = false
     pub emoji_images: Map<str, ui.ImageId> = Map.new()
+    pub media_images: Map<str, MediaImageRef> = Map.new()
+    pub loading_media_urls: Set<str> = Set.new()
+    pub failed_media_urls: Set<str> = Set.new()
+    pub timeline_follow_bottom: bool = true
+    pub scroll_timeline_to_bottom: bool = false
     pub logging_in: bool = false
     pub login_error: Option<str> = .None
     pub status_error: Option<str> = .None
@@ -303,6 +319,33 @@ fn maybe_queue_decrypt_selected(s: AppState, mut actions: Vec<Action>) {
     collect_encrypted_events_for_room(s, rid, mut batch)
     if !batch.is_empty() {
         actions.push(Action.DecryptEvents { events: move batch })
+    }
+}
+
+fn maybe_queue_media_for_selected(mut s: AppState, mut actions: Vec<Action>) {
+    let .Some(sess) = s.session else { return }
+    let .Some(rid) = s.selected_room else { return }
+    let .Some(room) = s.client.rooms.get_view(rid) else { return }
+    let to_fetch: Vec<(str, str)> = []
+    for ev in room.timeline {
+        if !ev.redacted && !ev.encrypted && (ev.msgtype == "m.image" || ev.msgtype == "m.sticker") && !ev.media_url.is_empty() {
+            let url = ev.media_url.clone()
+            let already_loaded = s.media_images.get_view(url).is_some()
+            if !already_loaded && !s.loading_media_urls.contains(url) && !s.failed_media_urls.contains(url) {
+                to_fetch.push((url, ev.media_file_json.clone()))
+            }
+        }
+    }
+    for pair in to_fetch {
+        let (url, fjson) = pair
+        if !s.loading_media_urls.contains(url) {
+            let _ = s.loading_media_urls.insert(url.clone())
+            actions.push(Action.FetchMedia {
+                session: sess.clone()
+                mxc_url: url.clone()
+                file_json: fjson.clone()
+            })
+        }
     }
 }
 
@@ -659,6 +702,13 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
             }
         }
         .SyncApplied(raw_json) => {
+            let prev_len: u64 = match s.selected_room {
+                .Some(rid) => match s.client.rooms.get_view(rid) {
+                    .Some(r) => r.timeline.len()
+                    .None => 0
+                }
+                .None => 0
+            }
             let res = try { matrix_core.apply_sync_json(mut s.client, raw_json)? }
             match res {
                 .Ok(_) => {
@@ -668,10 +718,24 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                         if !ordered.is_empty() {
                             let first_rid = ordered[0].clone()
                             s.selected_room = .Some(first_rid.clone())
+                            s.timeline_follow_bottom = true
+                            s.scroll_timeline_to_bottom = true
                             maybe_queue_history(mut s, first_rid, false, mut actions)
+                        }
+                    } else if s.timeline_follow_bottom {
+                        let new_len: u64 = match s.selected_room {
+                            .Some(rid) => match s.client.rooms.get_view(rid) {
+                                .Some(r) => r.timeline.len()
+                                .None => 0
+                            }
+                            .None => 0
+                        }
+                        if new_len > prev_len {
+                            s.scroll_timeline_to_bottom = true
                         }
                     }
                     maybe_queue_decrypt_selected(s, mut actions)
+                    maybe_queue_media_for_selected(mut s, mut actions)
                 }
                 .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
             }
@@ -702,12 +766,33 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         .EventDecrypted(room_id, event_id, dec_json) => {
             let res = try { matrix_core.apply_decrypted_event(mut s.client, room_id, event_id, dec_json)? }
             match res {
-                .Ok(_) => ()
+                .Ok(_) => {
+                    maybe_queue_media_for_selected(mut s, mut actions)
+                    if s.timeline_follow_bottom {
+                        s.scroll_timeline_to_bottom = true
+                    }
+                }
                 .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
             }
         }
+        .MediaDecoded(_, _, _, _) => ()
+        .MediaUploaded(mxc_url, w, h, img) => {
+            let _ = s.loading_media_urls.remove(mxc_url)
+            s.media_images.insert(mxc_url, MediaImageRef { width: w, height: h, image: img })
+            if s.timeline_follow_bottom {
+                s.scroll_timeline_to_bottom = true
+            }
+        }
+        .MediaFailed(mxc_url) => {
+            let _ = s.loading_media_urls.remove(mxc_url)
+            let _ = s.failed_media_urls.insert(mxc_url)
+        }
         .HistoryLoaded(room_id, raw_json) => {
             let _ = s.loading_history_rooms.remove(room_id)
+            let was_empty = match s.client.rooms.get_view(room_id) {
+                .Some(r) => r.timeline.is_empty()
+                .None => true
+            }
             let res = try { matrix_core.apply_messages_json(mut s.client, room_id.clone(), raw_json)? }
             match res {
                 .Ok(_) => {
@@ -718,6 +803,10 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
                         if !batch.is_empty() {
                             actions.push(Action.DecryptEvents { events: move batch })
                         }
+                    }
+                    maybe_queue_media_for_selected(mut s, mut actions)
+                    if was_empty && s.timeline_follow_bottom {
+                        s.scroll_timeline_to_bottom = true
                     }
                 }
                 .Err(e) => s.status_error = .Some(matrix_core.error_message(e))
@@ -736,8 +825,11 @@ pub fn reduce(mut s: AppState, move msg: Msg) -> Vec<Action> {
         .SelectRoom(room_id) => {
             s.selected_room = .Some(room_id.clone())
             s.compose_mode = .Normal
+            s.timeline_follow_bottom = true
+            s.scroll_timeline_to_bottom = true
             maybe_queue_history(mut s, room_id.clone(), false, mut actions)
             maybe_queue_decrypt_selected(s, mut actions)
+            maybe_queue_media_for_selected(mut s, mut actions)
             match s.session {
                 .Some(sess) => {
                     match s.client.rooms.get_view(room_id) {

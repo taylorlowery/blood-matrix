@@ -42,6 +42,11 @@ pub struct TimelineEvent {
     pub encrypted: bool = false
     pub session_id: str = ""
     pub raw_event_json: str = ""
+    pub msgtype: str = "m.text"
+    pub media_url: str = ""
+    pub media_file_json: str = ""
+    pub media_w: u32 = 0u32
+    pub media_h: u32 = 0u32
     pub reactions: Vec<ReactionGroup> = []
 }
 

@@ -374,6 +374,56 @@ pub fn fetch_joined_members(session: Session, room_id: str) -> Vec<str> needs { 
     out
 }
 
+pub fn parse_mxc_url(mxc: str) -> Option<(str, str)> {
+    if !mxc.starts_with("mxc://") {
+        return .None
+    }
+    let rest = mxc[6..mxc.len()]
+    let slash: Option<u64> = .None
+    for i in 0..rest.len() {
+        if rest.byte(i) == '/' {
+            slash = .Some(i)
+            break
+        }
+    }
+    match slash {
+        .Some(pos) => {
+            if pos == 0 || pos + 1 >= rest.len() {
+                .None
+            } else {
+                .Some((rest[0..pos].clone(), rest[(pos + 1)..rest.len()].clone()))
+            }
+        }
+        .None => .None
+    }
+}
+
+pub fn download_media(session: Session, mxc_url: str) -> Vec<u8> needs { http.Call } fails { MatrixError } {
+    let .Some((server, media_id)) = parse_mxc_url(mxc_url) else {
+        fail MatrixError.InvalidUrl { detail: "invalid mxc URL: $mxc_url" }
+    }
+    let base = normalize_homeserver(session.homeserver)
+    let srv_enc = url_encode_segment(server)
+    let mid_enc = url_encode_segment(media_id)
+
+    let v1_url = "$base/_matrix/client/v1/media/download/$srv_enc/$mid_enc"
+    let req1 = build_auth_request(.Get, v1_url, session.access_token)?
+    let resp1 = try { http.Call.execute(req1)? } catch {
+        e => fail MatrixError.Network { detail: e.describe() }
+    }
+    if resp1.is_ok() {
+        return resp1.bytes().to_vec()
+    }
+    if resp1.status != 404u16 {
+        fail parse_matrix_http_error(resp1.status, resp1.bytes())
+    }
+
+    let v3_url = "$base/_matrix/media/v3/download/$srv_enc/$mid_enc"
+    let req2 = build_auth_request(.Get, v3_url, session.access_token)?
+    let resp2 = execute_checked(req2)?
+    resp2.bytes().to_vec()
+}
+
 pub fn fetch_backup_keys_only(session: Session) -> BackupKeysDownload needs { http.Call } fails { MatrixError } {
     let ver_body = execute_raw_request(session, "GET", "/_matrix/client/v3/room_keys/version", "")?
     let vb = std.bytes.of_str(ver_body)

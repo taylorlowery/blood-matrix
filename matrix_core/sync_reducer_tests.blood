@@ -555,3 +555,61 @@ test "sync preserves raw_event_json on encrypted events and apply_decrypted_even
     assert after.timeline[0].body == "decrypted hello!"
     assert after.timeline[0].raw_event_json == ""
 }
+
+test "sync and apply_decrypted_event extract plain and encrypted m.image metadata" {
+    let payload = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!img:example.org": {
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$plain_img",
+                  "type": "m.room.message",
+                  "sender": "@alice:example.org",
+                  "origin_server_ts": 100,
+                  "content": {"msgtype": "m.image", "body": "logo.png", "url": "mxc://example.org/plain1", "info": {"w": 320, "h": 240}}
+                },
+                {
+                  "event_id": "$enc_img",
+                  "type": "m.room.encrypted",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 200,
+                  "content": {"algorithm": "m.megolm.v1.aes-sha2", "session_id": "s1", "ciphertext": "xyz"}
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let dec_img = r#"{
+      "event_id": "$enc_img",
+      "type": "m.room.message",
+      "sender": "@bob:example.org",
+      "origin_server_ts": 200,
+      "content": {
+        "msgtype": "m.image",
+        "body": "meme.jpg",
+        "file": {"url": "mxc://example.org/enc99", "v": "v2", "iv": "abc"},
+        "info": {"w": 800, "h": 600}
+      }
+    }"#
+    let st = new_client_state("@alice:example.org")
+    apply_sync_json(mut st, payload)?
+    apply_decrypted_event(mut st, "!img:example.org", r"$enc_img", dec_img)?
+    let room = st.rooms.get("!img:example.org")?
+    assert room.timeline.len() == 2
+    assert room.timeline[0].msgtype == "m.image"
+    assert room.timeline[0].media_url == "mxc://example.org/plain1"
+    assert room.timeline[0].media_file_json == ""
+    assert room.timeline[0].media_w == 320u32
+    assert room.timeline[0].media_h == 240u32
+
+    assert room.timeline[1].msgtype == "m.image"
+    assert room.timeline[1].media_url == "mxc://example.org/enc99"
+    assert room.timeline[1].media_file_json.contains("enc99")
+    assert room.timeline[1].media_w == 800u32
+    assert room.timeline[1].media_h == 600u32
+}

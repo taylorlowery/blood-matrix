@@ -203,6 +203,30 @@ fn apply_pending_to_event(mut room: RoomState, ev_in: TimelineEvent) -> Timeline
     move ev
 }
 
+fn populate_media_fields(mut ev: TimelineEvent, content: std.json.Cursor) {
+    let mt = content.str_or("msgtype", "m.text") ?? "m.text"
+    ev.msgtype = mt.clone()
+    if mt == "m.image" || mt == "m.sticker" {
+        match content.opt_field("file") ?? .None {
+            .Some(fc) => {
+                let raw_b = fc.raw() ?? []
+                ev.media_file_json = std.text.from_utf8_slice(raw_b) ?? ""
+                ev.media_url = fc.str_or("url", "") ?? ""
+            }
+            .None => {
+                ev.media_url = content.str_or("url", "") ?? ""
+            }
+        }
+        match content.opt_field("info") ?? .None {
+            .Some(ic) => {
+                ev.media_w = (ic.u64_or("w", 0) ?? 0).to_u32()
+                ev.media_h = (ic.u64_or("h", 0) ?? 0).to_u32()
+            }
+            .None => ()
+        }
+    }
+}
+
 fn parse_timeline_event(mut room: RoomState, ev: std.json.Cursor) -> Option<TimelineEvent> {
     let kind = ev.str_or("type", "") ?? ""
     let event_id = ev.str_or("event_id", "") ?? ""
@@ -344,6 +368,7 @@ fn parse_timeline_event(mut room: RoomState, ev: std.json.Cursor) -> Option<Time
         formatted_body
         reply_to_event_id: reply_to
     }
+    populate_media_fields(mut parsed, content)
     .Some(apply_pending_to_event(mut room, parsed))
 }
 
@@ -642,6 +667,7 @@ pub fn apply_decrypted_event(mut st: ClientState, room_id: str, event_id: str, d
                             .None => Option<str>.None
                         }
                         ev.reply_to_event_id = reply_opt
+                        populate_media_fields(mut ev, content)
                         room.timeline[idx] = apply_pending_to_event(mut room, ev)
                     }
                     .None => apply_timeline_event(mut room, cur)
