@@ -346,24 +346,6 @@ fn send_encrypted_message_like(
     matrix_core.live_send_encrypted_event(session, room_id, txn_id, content_raw)
 }
 
-fn plain_text_content_json(body: str, reply_to: Option<str>) -> str {
-    let eb = std.json.encode(body)
-    match reply_to {
-        .Some(rid) => {
-            let er = std.json.encode(rid)
-            "{\"msgtype\":\"m.text\",\"body\":$eb,\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":$er}}}"
-        }
-        .None => "{\"msgtype\":\"m.text\",\"body\":$eb}"
-    }
-}
-
-fn edit_content_json(target_event_id: str, new_body: str) -> str {
-    let eb = std.json.encode(new_body)
-    let ef = std.json.encode("* $new_body")
-    let et = std.json.encode(target_event_id)
-    "{\"msgtype\":\"m.text\",\"body\":$ef,\"m.new_content\":{\"msgtype\":\"m.text\",\"body\":$eb},\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":$et}}"
-}
-
 fn reaction_content_json(event_id: str, key: str) -> str {
     let ee = std.json.encode(event_id)
     let ek = std.json.encode(key)
@@ -739,7 +721,7 @@ fn execute_action(
         }
         .SendText { session, room_id, txn_id, body, reply_to, encrypted } => {
             let res: Result<str, str> = if encrypted {
-                let c = plain_text_content_json(body, reply_to)
+                let c = matrix_core.build_text_event_content_json(body, reply_to)
                 send_encrypted_message_like(session, room_id, txn_id, "m.room.message", c, crypto)
             } else {
                 matrix_core.live_send_text(session, room_id, txn_id, body, reply_to)
@@ -751,7 +733,7 @@ fn execute_action(
         }
         .EditText { session, room_id, txn_id, target_event_id, new_body, encrypted } => {
             let res: Result<str, str> = if encrypted {
-                let c = edit_content_json(target_event_id, new_body)
+                let c = matrix_core.build_edit_event_content_json(target_event_id, new_body)
                 send_encrypted_message_like(session, room_id, txn_id, "m.room.message", c, crypto)
             } else {
                 matrix_core.live_edit_text(session, room_id, txn_id, target_event_id, new_body)
@@ -1028,6 +1010,38 @@ fn scroll_timeline_to_bottom_now(
     }
 }
 
+fn resolve_font_path(pattern: str, fallback: str) -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("fc-match")
+    cmd.args = ["-f", "%{file}", pattern.clone()]
+    cmd.timeout_ns = 1_000_000_000
+    let res = try { std.sys.Process.run_status(cmd)? }
+    match res {
+        .Ok(out) => {
+            if out.status == std.sys.Exit.Code(0) && !out.timed_out {
+                let p = out.stdout.trim()
+                if !p.is_empty() {
+                    return p
+                }
+            }
+            fallback.clone()
+        }
+        .Err(_) => fallback.clone()
+    }
+}
+
+fn register_markdown_fonts(mut sh: ui.Window) needs { ui.WindowHost, std.sys.Process } {
+    let italic_path = resolve_font_path(
+        "Liberation Sans:style=Italic",
+        "/usr/share/fonts/liberation/LiberationSans-Italic.ttf",
+    )
+    let bold_italic_path = resolve_font_path(
+        "Liberation Sans:style=Bold Italic",
+        "/usr/share/fonts/liberation/LiberationSans-BoldItalic.ttf",
+    )
+    let _ = sh.font(FACE_ITALIC, italic_path, 0u8)
+    let _ = sh.font(FACE_BOLD_ITALIC, bold_italic_path, 1u8)
+}
+
 pub fn main() -> u8 {
     provide {
         ui.WindowHost
@@ -1096,6 +1110,7 @@ pub fn main() -> u8 {
                 exit_code = 2u8
             } else {
                 defer sh.close()
+                register_markdown_fonts(mut sh)
                 let tried_emojis: Set<str> = Set.new()
                 preload_emoji_images(mut sh, mut start_state, mut tried_emojis)
                 preload_ui_icons(mut sh, mut start_state)

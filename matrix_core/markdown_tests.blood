@@ -1,0 +1,45 @@
+namespace matrix_core
+
+test "markdown_to_matrix_html converts inline emphasis, bold, code, and strike" {
+    assert markdown_to_matrix_html("_recursion_") == .Some("<em>recursion</em>")
+    assert markdown_to_matrix_html("*italic*") == .Some("<em>italic</em>")
+    assert markdown_to_matrix_html("**bold**") == .Some("<strong>bold</strong>")
+    assert markdown_to_matrix_html("__bold__") == .Some("<strong>bold</strong>")
+    assert markdown_to_matrix_html("***both***") == .Some("<strong><em>both</em></strong>")
+    assert markdown_to_matrix_html("___both___") == .Some("<strong><em>both</em></strong>")
+    assert markdown_to_matrix_html("`code <x>`") == .Some("<code>code &lt;x&gt;</code>")
+    assert markdown_to_matrix_html("~~gone~~") == .Some("<del>gone</del>")
+    assert markdown_to_matrix_html("a _b_ and **c** & `d`") == .Some("a <em>b</em> and <strong>c</strong> &amp; <code>d</code>")
+}
+
+test "markdown_to_matrix_html handles blockquotes and fenced code blocks" {
+    assert markdown_to_matrix_html("> hello\n> _world_") == .Some("<blockquote>hello<br><em>world</em></blockquote>")
+    let fenced = "```blood\nlet x = a < b\n```"
+    assert markdown_to_matrix_html(fenced) == .Some("<pre><code>let x = a &lt; b</code></pre>")
+    let mixed = "note:\n> quoted\nafter"
+    assert markdown_to_matrix_html(mixed) == .Some("note:<blockquote>quoted</blockquote>after")
+}
+
+test "markdown_to_matrix_html returns None for plain text and snake_case" {
+    assert markdown_to_matrix_html("hello world").is_none()
+    assert markdown_to_matrix_html("snake_case_var").is_none()
+    assert markdown_to_matrix_html("foo_bar_baz and 1_2_3").is_none()
+    assert markdown_to_matrix_html("").is_none()
+    assert markdown_to_matrix_html("a < b & c > d").is_none()
+}
+
+test "build_text_event_content_json and build_edit_event_content_json emit formatted_body" {
+    let md_json = build_text_event_content_json("_recursion_", .None)
+    assert md_json.contains(r#""format":"org.matrix.custom.html""#)
+    assert md_json.contains(r#""formatted_body":"<em>recursion</em>""#)
+    assert md_json.contains(r#""body":"_recursion_""#)
+    assert !md_json.contains("m.in_reply_to")
+
+    let plain_json = build_text_event_content_json("hello world", .Some(r"$p1"))
+    assert !plain_json.contains("formatted_body")
+    assert plain_json.contains(r#""m.in_reply_to":{"event_id":"$p1"}"#)
+
+    let edit_json = build_edit_event_content_json(r"$e1", "**fixed**")
+    assert edit_json.contains(r#""rel_type":"m.replace""#)
+    assert edit_json.contains(r#""formatted_body":"<strong>fixed</strong>""#)
+}

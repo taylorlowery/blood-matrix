@@ -668,3 +668,70 @@ test "mini circular read receipts exclude self, and clicking inline image opens/
     w1.input_with(mut s, .Activate { id: lb_hdr.child("lb_close_btn") }, draw, noop_on)
     assert s.lightbox.is_none()
 }
+
+test "markdown messages render both raw markdown and Element formatted_body headlessly" {
+    let md_sync = r#"{
+      "next_batch": "s1",
+      "rooms": {
+        "join": {
+          "!md:example.org": {
+            "state": {
+              "events": [
+                {"type": "m.room.name", "content": {"name": "Markdown"}}
+              ]
+            },
+            "timeline": {
+              "events": [
+                {
+                  "event_id": "$md1",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 100,
+                  "content": {"msgtype": "m.text", "body": "_recursion_ and `fn()`"}
+                },
+                {
+                  "event_id": "$md2",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 101,
+                  "content": {
+                    "msgtype": "m.text",
+                    "body": "> quoted\n\n**bold**",
+                    "format": "org.matrix.custom.html",
+                    "formatted_body": "<blockquote>quoted</blockquote><p><strong>bold</strong></p>"
+                  }
+                },
+                {
+                  "event_id": "$md3",
+                  "type": "m.room.message",
+                  "sender": "@bob:example.org",
+                  "origin_server_ts": 102,
+                  "content": {
+                    "msgtype": "m.text",
+                    "body": "```blood\nlet x = 1\n```"
+                  }
+                }
+              ]
+            }
+          }
+        }
+      }
+    }"#
+    let s = initial_state()
+    let _ = reduce(mut s, .LoginSucceeded(matrix_core.Session {
+        homeserver: "https://hs.example.org"
+        user_id: "@alice:example.org"
+        device_id: "D1"
+        access_token: "tok"
+    }))
+    let _ = reduce(mut s, .SyncApplied(md_sync))
+
+    let sh = ui.FakeShell {}
+    let w = ui.Scene.open<Msg>(512, 1200.0, 760.0)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+
+    let grp = ui.key("chat_root").child("main_pane").child("timeline").child("grp_0")
+    assert w.rect_of(grp.child(r"msg_$md1")).is_some()
+    assert w.rect_of(grp.child(r"msg_$md2")).is_some()
+    assert w.rect_of(grp.child(r"msg_$md3")).is_some()
+}

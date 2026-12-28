@@ -80,3 +80,45 @@ test "wrap_rich_tokens wraps long prose with mentions and merges adjacent words"
         _ => assert false
     }
 }
+
+test "parse_message_line parses inline markdown formatting and keeps snake_case literal" {
+    let room = sample_room_with_bob()
+    let ital = parse_message_line("_recursion_", room)
+    assert ital.len() == 1
+    assert ital[0] == InlineToken.Styled { text: "recursion", fmt: .Italic }
+
+    let mixed = parse_message_line("**bold** and `code` and ~~old~~ and ***both***", room)
+    assert mixed.len() == 7
+    assert mixed[0] == InlineToken.Styled { text: "bold", fmt: .Bold }
+    assert mixed[2] == InlineToken.Styled { text: "code", fmt: .Code }
+    assert mixed[4] == InlineToken.Styled { text: "old", fmt: .Strike }
+    assert mixed[6] == InlineToken.Styled { text: "both", fmt: .BoldItalic }
+
+    let snake = parse_message_line("foo_bar_baz", room)
+    assert snake.len() == 1
+    assert snake[0] == InlineToken.Text("foo_bar_baz")
+
+    assert clean_plain_preview("try _recursion_ and `fn()`", room) == "try recursion and fn()"
+}
+
+test "normalize_matrix_html_to_markdown handles Element HTML and strips mx-reply" {
+    let html = r#"<mx-reply><blockquote><a href="https://matrix.to/#/!r/$0">In reply to</a></blockquote></mx-reply><p><em>recursion</em> and <strong><em>both</em></strong> &amp; <code>a &lt; b</code></p>"#
+    let md = normalize_matrix_html_to_markdown(html)
+    assert md == "*recursion* and ***both*** & `a < b`"
+
+    let mention_html = r#"hi <a href="https://matrix.to/#/@bob:example.org">Bob</a>"#
+    assert normalize_matrix_html_to_markdown(mention_html) == "hi [Bob](https://matrix.to/#/@bob:example.org)"
+
+    let pre_html = "<pre><code>x &lt; 1\ny &gt; 2</code></pre>"
+    assert normalize_matrix_html_to_markdown(pre_html) == "```\nx < 1\ny > 2\n```"
+}
+
+test "split_markdown_blocks splits paragraphs, quotes, and fenced code blocks" {
+    let src = "intro\n> line 1\n> line 2\n```\nlet x = 1\n```\nend"
+    let blocks = split_markdown_blocks(src)
+    assert blocks.len() == 4
+    assert blocks[0] == RichBlock.Paragraph("intro")
+    assert blocks[1] == RichBlock.Quote("line 1\nline 2")
+    assert blocks[2] == RichBlock.CodeBlock("let x = 1")
+    assert blocks[3] == RichBlock.Paragraph("end")
+}

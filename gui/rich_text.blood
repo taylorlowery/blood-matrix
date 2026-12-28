@@ -1,8 +1,19 @@
 namespace gui
 
+@derive(Copy, Eq)
+pub enum TextFormat {
+    Plain
+    Italic
+    Bold
+    BoldItalic
+    Code
+    Strike
+}
+
 @derive(Eq)
 pub enum InlineToken {
     Text(str)
+    Styled { text: str, fmt: TextFormat }
     Emoji(str)
     Mention { label: str, target: str }
 }
@@ -10,6 +21,13 @@ pub enum InlineToken {
 @derive(Eq)
 pub struct RichLine {
     pub tokens: Vec<InlineToken>
+}
+
+@derive(Eq)
+pub enum RichBlock {
+    Paragraph(str)
+    Quote(str)
+    CodeBlock(str)
 }
 
 pub fn strip_reply_fallback(body: str, has_reply: bool) -> str {
@@ -39,6 +57,435 @@ pub fn strip_reply_fallback(body: str, has_reply: bool) -> str {
         rest.push(lines[i].clone())
     }
     std.text.join(rest, "\n")
+}
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+fn starts_with_ci_at(s: str, pos: u64, needle_lower: str) -> bool {
+    if pos + needle_lower.len() > s.len() {
+        return false
+    }
+    for i in 0..needle_lower.len() {
+        if ascii_lower_byte(s.byte(pos + i)) != needle_lower.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn find_ci_from(s: str, needle_lower: str, from: u64) -> Option<u64> {
+    if needle_lower.is_empty() || from + needle_lower.len() > s.len() {
+        return .None
+    }
+    let last = s.len() - needle_lower.len()
+    let i = from
+    while i <= last {
+        if starts_with_ci_at(s, i, needle_lower) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn unescape_html_entities(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            if starts_with_ci_at(s, i, "&lt;") {
+                out.push("<")
+                i += 4
+                continue
+            } else if starts_with_ci_at(s, i, "&gt;") {
+                out.push(">")
+                i += 4
+                continue
+            } else if starts_with_ci_at(s, i, "&amp;") {
+                out.push("&")
+                i += 5
+                continue
+            } else if starts_with_ci_at(s, i, "&quot;") {
+                out.push("\"")
+                i += 6
+                continue
+            } else if starts_with_ci_at(s, i, "&#39;") {
+                out.push("'")
+                i += 5
+                continue
+            } else if starts_with_ci_at(s, i, "&apos;") {
+                out.push("'")
+                i += 6
+                continue
+            } else if starts_with_ci_at(s, i, "&nbsp;") {
+                out.push(" ")
+                i += 6
+                continue
+            }
+        }
+        if s.is_char_boundary(i) {
+            let dec = std.text.decode_char(s, i)
+            let step = if dec.len > 0 && i + dec.len <= s.len() { dec.len } else { 1 }
+            out.push(s[i..(i + step)])
+            i += step
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+fn extract_href_attr(tag_inner: str) -> Option<str> {
+    let pos = match find_ci_from(tag_inner, "href=", 0) {
+        .Some(p) => p + 5
+        .None => return .None
+    }
+    if pos >= tag_inner.len() {
+        return .None
+    }
+    let q = tag_inner.byte(pos)
+    if q == '"' || q == '\'' {
+        let end = pos + 1
+        while end < tag_inner.len() && tag_inner.byte(end) != q {
+            end += 1
+        }
+        if end > pos + 1 {
+            return .Some(unescape_html_entities(tag_inner[(pos + 1)..end].clone()))
+        }
+        .None
+    } else {
+        let end = pos
+        while end < tag_inner.len() && tag_inner.byte(end) != ' ' && tag_inner.byte(end) != '>' {
+            end += 1
+        }
+        if end > pos {
+            return .Some(unescape_html_entities(tag_inner[pos..end].clone()))
+        }
+        .None
+    }
+}
+
+fn tag_name_lower(tag_inner: str) -> str {
+    let t = tag_inner.trim()
+    let start: u64 = if t.starts_with("/") { 1 } else { 0 }
+    let end = start
+    while end < t.len() {
+        let b = t.byte(end)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '/' {
+            break
+        }
+        end += 1
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        out.push_byte(ascii_lower_byte(t.byte(i)))
+    }
+    out.to_str() ?? ""
+}
+
+fn strip_inner_html_tags(s: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == '<' {
+            let close = try { s.find_from(">", i + 1)? } catch {
+                NotFound { .. } => {
+                    out.push("<")
+                    i += 1
+                    continue
+                }
+            }
+            let inner = s[(i + 1)..close].clone()
+            if tag_name_lower(inner) == "br" {
+                out.push("\n")
+            }
+            i = close + 1
+            continue
+        }
+        if s.is_char_boundary(i) {
+            let dec = std.text.decode_char(s, i)
+            let step = if dec.len > 0 && i + dec.len <= s.len() { dec.len } else { 1 }
+            out.push(s[i..(i + step)])
+            i += step
+        } else {
+            i += 1
+        }
+    }
+    unescape_html_entities(out)
+}
+
+fn prefix_quote_lines(s: str) -> str {
+    let trimmed = s.trim()
+    if trimmed.is_empty() {
+        return ""
+    }
+    let lines = trimmed.split("\n")
+    let out: Vec<str> = []
+    for ln in lines {
+        out.push("> $ln")
+    }
+    std.text.join(out, "\n")
+}
+
+pub fn normalize_matrix_html_to_markdown(html: str) -> str {
+    let out = ""
+    let i: u64 = 0
+    while i < html.len() {
+        if html.byte(i) == '<' {
+            // Strip <mx-reply>...</mx-reply>
+            if starts_with_ci_at(html, i, "<mx-reply") {
+                match find_ci_from(html, "</mx-reply>", i) {
+                    .Some(end_pos) => {
+                        i = end_pos + 11
+                        while i < html.len() && (html.byte(i) == '\n' || html.byte(i) == '\r') {
+                            i += 1
+                        }
+                        continue
+                    }
+                    .None => ()
+                }
+            }
+            // <pre><code>...</code></pre> or <pre>...</pre>
+            if starts_with_ci_at(html, i, "<pre") {
+                let open_end = try { html.find_from(">", i + 4)? } catch {
+                    NotFound { .. } => i
+                }
+                if open_end > i {
+                    match find_ci_from(html, "</pre>", open_end + 1) {
+                        .Some(close_pos) => {
+                            let raw_code = strip_inner_html_tags(html[(open_end + 1)..close_pos].clone())
+                            if !out.is_empty() && !out.ends_with("\n") {
+                                out.push("\n")
+                            }
+                            out.push("```\n")
+                            out.push(raw_code)
+                            if !raw_code.ends_with("\n") {
+                                out.push("\n")
+                            }
+                            out.push("```\n")
+                            i = close_pos + 6
+                            continue
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            // <blockquote>...</blockquote>
+            if starts_with_ci_at(html, i, "<blockquote") {
+                let open_end = try { html.find_from(">", i + 11)? } catch {
+                    NotFound { .. } => i
+                }
+                if open_end > i {
+                    match find_ci_from(html, "</blockquote>", open_end + 1) {
+                        .Some(close_pos) => {
+                            let inner_md = normalize_matrix_html_to_markdown(html[(open_end + 1)..close_pos].clone())
+                            let quoted = prefix_quote_lines(inner_md)
+                            if !quoted.is_empty() {
+                                if !out.is_empty() && !out.ends_with("\n") {
+                                    out.push("\n")
+                                }
+                                out.push(quoted)
+                                out.push("\n")
+                            }
+                            i = close_pos + 13
+                            continue
+                        }
+                        .None => ()
+                    }
+                }
+            }
+            // <a href="https://matrix.to/#/...">label</a>
+            if starts_with_ci_at(html, i, "<a ") {
+                let open_end = try { html.find_from(">", i + 3)? } catch {
+                    NotFound { .. } => i
+                }
+                if open_end > i {
+                    let attrs = html[(i + 3)..open_end].clone()
+                    match find_ci_from(html, "</a>", open_end + 1) {
+                        .Some(close_pos) => {
+                            let label = strip_inner_html_tags(html[(open_end + 1)..close_pos].clone())
+                            match extract_href_attr(attrs) {
+                                .Some(href) => {
+                                    if href.starts_with("https://matrix.to/#/") || href.starts_with("http://matrix.to/#/") {
+                                        out.push("[$label]($href)")
+                                    } else {
+                                        out.push(label)
+                                    }
+                                }
+                                .None => out.push(label)
+                            }
+                            i = close_pos + 4
+                            continue
+                        }
+                        .None => ()
+                    }
+                }
+            }
+
+            let close_gt = try { html.find_from(">", i + 1)? } catch {
+                NotFound { .. } => {
+                    out.push("<")
+                    i += 1
+                    continue
+                }
+            }
+            let inner = html[(i + 1)..close_gt].clone()
+            let tname = tag_name_lower(inner)
+            let is_close = inner.trim().starts_with("/")
+            if tname == "em" || tname == "i" {
+                out.push("*")
+            } else if tname == "strong" || tname == "b" {
+                out.push("**")
+            } else if tname == "code" {
+                out.push("`")
+            } else if tname == "del" || tname == "s" {
+                out.push("~~")
+            } else if tname == "br" {
+                out.push("\n")
+            } else if tname == "p" {
+                if is_close {
+                    out.push("\n")
+                } else if !out.is_empty() && !out.ends_with("\n") {
+                    out.push("\n")
+                }
+            }
+            i = close_gt + 1
+            continue
+        }
+        // HTML entity
+        if html.byte(i) == '&' {
+            if starts_with_ci_at(html, i, "&lt;") {
+                out.push("<")
+                i += 4
+                continue
+            } else if starts_with_ci_at(html, i, "&gt;") {
+                out.push(">")
+                i += 4
+                continue
+            } else if starts_with_ci_at(html, i, "&amp;") {
+                out.push("&")
+                i += 5
+                continue
+            } else if starts_with_ci_at(html, i, "&quot;") {
+                out.push("\"")
+                i += 6
+                continue
+            } else if starts_with_ci_at(html, i, "&#39;") {
+                out.push("'")
+                i += 5
+                continue
+            } else if starts_with_ci_at(html, i, "&apos;") {
+                out.push("'")
+                i += 6
+                continue
+            } else if starts_with_ci_at(html, i, "&nbsp;") {
+                out.push(" ")
+                i += 6
+                continue
+            }
+        }
+        if html.is_char_boundary(i) {
+            let dec = std.text.decode_char(html, i)
+            let step = if dec.len > 0 && i + dec.len <= html.len() { dec.len } else { 1 }
+            out.push(html[i..(i + step)])
+            i += step
+        } else {
+            i += 1
+        }
+    }
+    // Trim trailing newline added by block tags
+    while out.ends_with("\n") {
+        out = out[0..(out.len() - 1)].clone()
+    }
+    out
+}
+
+pub fn message_markdown_source(ev: matrix_core.TimelineEvent) -> str {
+    match ev.formatted_body {
+        .Some(html) => {
+            if !html.trim().is_empty() {
+                let norm = normalize_matrix_html_to_markdown(html)
+                if !norm.trim().is_empty() {
+                    return norm
+                }
+            }
+        }
+        .None => ()
+    }
+    strip_reply_fallback(ev.body, ev.reply_to_event_id.is_some())
+}
+
+pub fn split_markdown_blocks(text: str) -> Vec<RichBlock> {
+    let blocks: Vec<RichBlock> = []
+    if text.is_empty() {
+        return blocks
+    }
+    let lines = text.split("\n")
+    let para_lines: Vec<str> = []
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        // Fenced code block
+        if line.starts_with("```") {
+            let close_idx: Option<u64> = .None
+            let j = i + 1
+            while j < lines.len() {
+                if lines[j].trim() == "```" {
+                    close_idx = .Some(j)
+                    break
+                }
+                j += 1
+            }
+            match close_idx {
+                .Some(end_i) => {
+                    if !para_lines.is_empty() {
+                        blocks.push(RichBlock.Paragraph(std.text.join(para_lines, "\n")))
+                        para_lines.clear()
+                    }
+                    let code_lines: Vec<str> = []
+                    for k in (i + 1)..end_i {
+                        code_lines.push(lines[k].clone())
+                    }
+                    blocks.push(RichBlock.CodeBlock(std.text.join(code_lines, "\n")))
+                    i = end_i + 1
+                    continue
+                }
+                .None => ()
+            }
+        }
+        // Blockquote run
+        if line == ">" || line.starts_with("> ") {
+            if !para_lines.is_empty() {
+                blocks.push(RichBlock.Paragraph(std.text.join(para_lines, "\n")))
+                para_lines.clear()
+            }
+            let q_lines: Vec<str> = []
+            while i < lines.len() && (lines[i] == ">" || lines[i].starts_with("> ")) {
+                let ql = if lines[i].starts_with("> ") {
+                    lines[i][2..lines[i].len()].clone()
+                } else {
+                    ""
+                }
+                q_lines.push(ql)
+                i += 1
+            }
+            blocks.push(RichBlock.Quote(std.text.join(q_lines, "\n")))
+            continue
+        }
+        para_lines.push(line.clone())
+        i += 1
+    }
+    if !para_lines.is_empty() {
+        blocks.push(RichBlock.Paragraph(std.text.join(para_lines, "\n")))
+    }
+    blocks
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -182,6 +629,143 @@ fn match_bare_mention(line: str, pos: u64, room: matrix_core.RoomState) -> Optio
     }
     let label = format_mention_label("", decoded_target, room)
     .Some((end, InlineToken.Mention { label, target: decoded_target }))
+}
+
+fn is_ascii_alnum_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+fn starts_with_bytes_at(s: str, pos: u64, prefix: str) -> bool {
+    if pos + prefix.len() > s.len() {
+        return false
+    }
+    for i in 0..prefix.len() {
+        if s.byte(pos + i) != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+fn find_inline_close(
+    line: str,
+    from: u64,
+    delim: str,
+    require_boundary: bool,
+    trim_check: bool,
+    same_char_guard: bool,
+) -> Option<u64> {
+    if from >= line.len() || delim.is_empty() {
+        return .None
+    }
+    if trim_check && line.byte(from) == ' ' {
+        return .None
+    }
+    let d0 = delim.byte(0)
+    let search = from
+    while search < line.len() {
+        let found = try { line.find_from(delim, search)? } catch {
+            NotFound { .. } => return .None
+        }
+        let after = found + delim.len()
+        let interior_ok = found > from && (!trim_check || line.byte(found - 1) != ' ')
+        let boundary_ok = !require_boundary || after >= line.len() || !is_ascii_alnum_byte(line.byte(after))
+        let run_ok = !same_char_guard || after >= line.len() || line.byte(after) != d0
+        if interior_ok && boundary_ok && run_ok {
+            return .Some(found)
+        }
+        search = found + 1
+    }
+    .None
+}
+
+fn match_inline_format(line: str, pos: u64) -> Option<(u64, InlineToken)> {
+    let b = line.byte(pos)
+    // Inline code: `...`
+    if b == '`' {
+        match find_inline_close(line, pos + 1, "`", false, false, false) {
+            .Some(close) => {
+                let inner = line[(pos + 1)..close].clone()
+                return .Some((close + 1, InlineToken.Styled { text: inner, fmt: .Code }))
+            }
+            .None => return .None
+        }
+    }
+    // Bold + italic: ***...*** or ___...___
+    if b == '*' && starts_with_bytes_at(line, pos, "***") {
+        match find_inline_close(line, pos + 3, "***", false, true, false) {
+            .Some(close) => {
+                return .Some((close + 3, InlineToken.Styled { text: line[(pos + 3)..close].clone(), fmt: .BoldItalic }))
+            }
+            .None => ()
+        }
+    }
+    if b == '_' && starts_with_bytes_at(line, pos, "___") {
+        let prev_ok = pos == 0 || !is_ascii_alnum_byte(line.byte(pos - 1))
+        if prev_ok {
+            match find_inline_close(line, pos + 3, "___", true, true, false) {
+                .Some(close) => {
+                    return .Some((close + 3, InlineToken.Styled { text: line[(pos + 3)..close].clone(), fmt: .BoldItalic }))
+                }
+                .None => ()
+            }
+        }
+    }
+    // Bold: **...** or __...__
+    if b == '*' && starts_with_bytes_at(line, pos, "**") {
+        match find_inline_close(line, pos + 2, "**", false, true, true) {
+            .Some(close) => {
+                return .Some((close + 2, InlineToken.Styled { text: line[(pos + 2)..close].clone(), fmt: .Bold }))
+            }
+            .None => ()
+        }
+    }
+    if b == '_' && starts_with_bytes_at(line, pos, "__") {
+        let prev_ok = pos == 0 || !is_ascii_alnum_byte(line.byte(pos - 1))
+        if prev_ok {
+            match find_inline_close(line, pos + 2, "__", true, true, true) {
+                .Some(close) => {
+                    return .Some((close + 2, InlineToken.Styled { text: line[(pos + 2)..close].clone(), fmt: .Bold }))
+                }
+                .None => ()
+            }
+        }
+    }
+    // Strikethrough: ~~...~~
+    if b == '~' && starts_with_bytes_at(line, pos, "~~") {
+        match find_inline_close(line, pos + 2, "~~", false, true, false) {
+            .Some(close) => {
+                return .Some((close + 2, InlineToken.Styled { text: line[(pos + 2)..close].clone(), fmt: .Strike }))
+            }
+            .None => ()
+        }
+    }
+    // Italic: *...* or _..._
+    if b == '*' {
+        let prev_star = pos > 0 && line.byte(pos - 1) == '*'
+        let next_star = pos + 1 < line.len() && line.byte(pos + 1) == '*'
+        if !prev_star && !next_star {
+            match find_inline_close(line, pos + 1, "*", false, true, true) {
+                .Some(close) => {
+                    return .Some((close + 1, InlineToken.Styled { text: line[(pos + 1)..close].clone(), fmt: .Italic }))
+                }
+                .None => ()
+            }
+        }
+    }
+    if b == '_' {
+        let prev_ok = pos == 0 || (!is_ascii_alnum_byte(line.byte(pos - 1)) && line.byte(pos - 1) != '_')
+        let next_under = pos + 1 < line.len() && line.byte(pos + 1) == '_'
+        if prev_ok && !next_under {
+            match find_inline_close(line, pos + 1, "_", true, true, true) {
+                .Some(close) => {
+                    return .Some((close + 1, InlineToken.Styled { text: line[(pos + 1)..close].clone(), fmt: .Italic }))
+                }
+                .None => ()
+            }
+        }
+    }
+    .None
 }
 
 fn is_emoji_base(cp: u32) -> bool {
@@ -335,7 +919,8 @@ pub fn parse_message_line(line: str, room: matrix_core.RoomState) -> Vec<InlineT
     let buf = ""
     let pos: u64 = 0
     while pos < line.len() {
-        if line.byte(pos) == '[' {
+        let ch = line.byte(pos)
+        if ch == '[' {
             match match_markdown_mention(line, pos, room) {
                 .Some((next_pos, tok)) => {
                     if !buf.is_empty() {
@@ -349,8 +934,22 @@ pub fn parse_message_line(line: str, room: matrix_core.RoomState) -> Vec<InlineT
                 .None => ()
             }
         }
-        if line.byte(pos) == 'h' {
+        if ch == 'h' {
             match match_bare_mention(line, pos, room) {
+                .Some((next_pos, tok)) => {
+                    if !buf.is_empty() {
+                        tokens.push(InlineToken.Text(buf))
+                        buf = ""
+                    }
+                    tokens.push(move tok)
+                    pos = next_pos
+                    continue
+                }
+                .None => ()
+            }
+        }
+        if ch == '`' || ch == '*' || ch == '_' || ch == '~' {
+            match match_inline_format(line, pos) {
                 .Some((next_pos, tok)) => {
                     if !buf.is_empty() {
                         tokens.push(InlineToken.Text(buf))
@@ -454,6 +1053,7 @@ pub fn clean_plain_preview(body: str, room: matrix_core.RoomState) -> str {
         for tok in toks {
             match tok {
                 .Text(t) => s.push(t)
+                .Styled { text, .. } => s.push(text)
                 .Emoji(sym) => s.push(sym)
                 .Mention { label, .. } => s.push(label)
             }
@@ -461,6 +1061,14 @@ pub fn clean_plain_preview(body: str, room: matrix_core.RoomState) -> str {
         out_lines.push(s)
     }
     std.text.join(out_lines, "\n")
+}
+
+fn can_merge_tokens(prev: InlineToken, next: InlineToken) -> bool {
+    match (prev, next) {
+        (.Text(_), .Text(_)) => true
+        (.Styled { fmt: f1, .. }, .Styled { fmt: f2, .. }) => f1 == f2 && f1 != .Code
+        _ => false
+    }
 }
 
 fn push_wrapped_item(
@@ -475,10 +1083,7 @@ fn push_wrapped_item(
     gap: f32,
 ) {
     let can_merge = if is_word && !cur.is_empty() {
-        match cur[cur.len() - 1] {
-            .Text(_) => true
-            _ => false
-        }
+        can_merge_tokens(cur[cur.len() - 1], tok)
     } else {
         false
     }
@@ -498,15 +1103,16 @@ fn push_wrapped_item(
     }
     if can_merge {
         let last_idx = cur.len() - 1
-        let prev = match cur[last_idx].clone() {
-            .Text(t) => t
-            _ => ""
+        let prev = cur[last_idx].clone()
+        match (prev, move tok) {
+            (.Text(p), .Text(w)) => {
+                cur[last_idx] = InlineToken.Text("$p $w")
+            }
+            (.Styled { text: p, fmt: pf }, .Styled { text: w, .. }) => {
+                cur[last_idx] = InlineToken.Styled { text: "$p $w", fmt: pf }
+            }
+            (_, other) => cur.push(move other)
         }
-        let next_word = match tok {
-            .Text(w) => w
-            _ => ""
-        }
-        cur[last_idx] = InlineToken.Text("$prev $next_word")
     } else {
         cur.push(move tok)
     }
@@ -534,6 +1140,20 @@ pub fn wrap_rich_tokens(tokens: Vec<InlineToken>, max_w: f32, char_w: f32, emoji
                     if !w.is_empty() {
                         let ww = w.len().to_f32() * char_w
                         push_wrapped_item(mut lines, mut cur, mut cur_w, .Text(w.clone()), ww, true, eff_max, char_w, gap)
+                    }
+                }
+            }
+            .Styled { text, fmt } => {
+                if fmt == .Code && text.len() <= 32 {
+                    let cw = text.len().to_f32() * char_w + 12.0
+                    push_wrapped_item(mut lines, mut cur, mut cur_w, .Styled { text: text.clone(), fmt }, cw, false, eff_max, char_w, gap)
+                } else {
+                    let words = text.split(" ")
+                    for w in words {
+                        if !w.is_empty() {
+                            let ww = w.len().to_f32() * char_w
+                            push_wrapped_item(mut lines, mut cur, mut cur_w, .Styled { text: w.clone(), fmt }, ww, true, eff_max, char_w, gap)
+                        }
                     }
                 }
             }

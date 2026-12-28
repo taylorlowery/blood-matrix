@@ -1,5 +1,8 @@
 namespace gui
 
+pub const FACE_ITALIC: u8 = ui.FACE_USER
+pub const FACE_BOLD_ITALIC: u8 = ui.FACE_USER + 1u8
+
 pub struct BloodPalette {
     pub void_bg: ui.Color
     pub surface: ui.Color

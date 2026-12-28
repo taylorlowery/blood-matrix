@@ -125,47 +125,6 @@ pub fn sync_once(session: Session, since: Option<str>, timeout_ms: u64) -> str n
 }
 
 @derive(std.Json)
-priv struct InReplyTo {
-    event_id: str
-}
-
-@derive(std.Json)
-priv struct ReplyRelatesTo {
-    @std.Json(rename: "m.in_reply_to")
-    in_reply_to: InReplyTo
-}
-
-@derive(std.Json)
-priv struct TextMessageBody {
-    msgtype: str = "m.text"
-    body: str
-}
-
-@derive(std.Json)
-priv struct ReplyMessageBody {
-    msgtype: str = "m.text"
-    body: str
-    @std.Json(rename: "m.relates_to")
-    relates_to: ReplyRelatesTo
-}
-
-@derive(std.Json)
-priv struct EditRelatesTo {
-    rel_type: str = "m.replace"
-    event_id: str
-}
-
-@derive(std.Json)
-priv struct EditMessageBody {
-    msgtype: str = "m.text"
-    body: str
-    @std.Json(rename: "m.new_content")
-    new_content: TextMessageBody
-    @std.Json(rename: "m.relates_to")
-    relates_to: EditRelatesTo
-}
-
-@derive(std.Json)
 priv struct RedactBody {
     @std.Json(omit_empty: true)
     reason: str = ""
@@ -190,20 +149,46 @@ priv struct TypingBody {
     timeout: u64
 }
 
+pub fn build_text_event_content_json(body: str, reply_to: Option<str>) -> str {
+    let eb = std.json.encode(body)
+    let fmt_fields = match markdown_to_matrix_html(body) {
+        .Some(html) => {
+            let eh = std.json.encode(html)
+            ",\"format\":\"org.matrix.custom.html\",\"formatted_body\":$eh"
+        }
+        .None => ""
+    }
+    let rel_field = match reply_to {
+        .Some(rid) => {
+            let er = std.json.encode(rid)
+            ",\"m.relates_to\":{\"m.in_reply_to\":{\"event_id\":$er}}"
+        }
+        .None => ""
+    }
+    "{\"msgtype\":\"m.text\",\"body\":$eb$fmt_fields$rel_field}"
+}
+
+pub fn build_edit_event_content_json(target_event_id: str, new_body: str) -> str {
+    let eb = std.json.encode(new_body)
+    let ef = std.json.encode("* $new_body")
+    let et = std.json.encode(target_event_id)
+    let fmt_fields = match markdown_to_matrix_html(new_body) {
+        .Some(html) => {
+            let eh = std.json.encode(html)
+            ",\"format\":\"org.matrix.custom.html\",\"formatted_body\":$eh"
+        }
+        .None => ""
+    }
+    let new_content = "{\"msgtype\":\"m.text\",\"body\":$eb$fmt_fields}"
+    "{\"msgtype\":\"m.text\",\"body\":$ef$fmt_fields,\"m.new_content\":$new_content,\"m.relates_to\":{\"rel_type\":\"m.replace\",\"event_id\":$et}}"
+}
+
 pub fn send_text(session: Session, room_id: str, txn_id: str, body: str, reply_to: Option<str>) -> str needs { http.Call } fails { MatrixError } {
     let base = normalize_homeserver(session.homeserver)
     let r_enc = url_encode_segment(room_id)
     let t_enc = url_encode_segment(txn_id)
     let url = "$base/_matrix/client/v3/rooms/$r_enc/send/m.room.message/$t_enc"
-    let json = match reply_to {
-        .Some(ev_id) => std.json.encode(ReplyMessageBody {
-            body: body.clone()
-            relates_to: ReplyRelatesTo {
-                in_reply_to: InReplyTo { event_id: ev_id.clone() }
-            }
-        })
-        .None => std.json.encode(TextMessageBody { body: body.clone() })
-    }
+    let json = build_text_event_content_json(body, reply_to)
     let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(json)
     let resp = execute_checked(req)?
     parse_event_id_response(resp)?
@@ -214,11 +199,7 @@ pub fn edit_text(session: Session, room_id: str, txn_id: str, target_event_id: s
     let r_enc = url_encode_segment(room_id)
     let t_enc = url_encode_segment(txn_id)
     let url = "$base/_matrix/client/v3/rooms/$r_enc/send/m.room.message/$t_enc"
-    let json = std.json.encode(EditMessageBody {
-        body: "* $new_body"
-        new_content: TextMessageBody { body: new_body.clone() }
-        relates_to: EditRelatesTo { event_id: target_event_id.clone() }
-    })
+    let json = build_edit_event_content_json(target_event_id, new_body)
     let req = build_auth_request(.Put, url, session.access_token)?.with_json_body(json)
     let resp = execute_checked(req)?
     parse_event_id_response(resp)?

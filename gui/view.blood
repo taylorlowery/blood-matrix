@@ -736,7 +736,34 @@ fn draw_mention_pill(
     }
 }
 
-fn draw_rich_text(
+fn draw_styled_token(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    fmt: TextFormat,
+    body_st: ui.StyleId,
+    italic_st: ui.StyleId,
+    bold_st: ui.StyleId,
+    bold_italic_st: ui.StyleId,
+    strike_st: ui.StyleId,
+    code_pill_st: ui.StyleId,
+    code_txt_st: ui.StyleId,
+) {
+    match fmt {
+        .Plain => v.text(key, text, body_st)
+        .Italic => v.text(key, text, italic_st)
+        .Bold => v.text(key, text, bold_st)
+        .BoldItalic => v.text(key, text, bold_italic_st)
+        .Strike => v.text(key, text, strike_st)
+        .Code => {
+            v.row(key, ui.Box { w: .Hug, align: .Center, style: code_pill_st }) { mut v =>
+                v.text("txt", text, code_txt_st)
+            }
+        }
+    }
+}
+
+fn draw_rich_lines(
     mut v: ui.View<Msg>,
     key: str,
     text: str,
@@ -744,6 +771,12 @@ fn draw_rich_text(
     self_id: str,
     emoji_images: Map<str, ui.ImageId>,
     body_st: ui.StyleId,
+    italic_st: ui.StyleId,
+    bold_st: ui.StyleId,
+    bold_italic_st: ui.StyleId,
+    strike_st: ui.StyleId,
+    code_pill_st: ui.StyleId,
+    code_txt_st: ui.StyleId,
     font_pt: f32,
     jumbo: bool,
     p: BloodPalette,
@@ -775,34 +808,66 @@ fn draw_rich_text(
                         let wrapped = wrap_rich_tokens(raw_tokens, avail_w, char_w, em_sz)
                         let wi: u64 = 0
                         for wl in wrapped {
-                            let wl_single: Option<str> = if wl.tokens.len() == 1 {
+                            if wl.tokens.len() == 1 {
                                 match wl.tokens[0] {
-                                    .Text(t) => .Some(t.clone())
-                                    _ => .None
+                                    .Text(t) => v.text("ln_${li}_${wi}", t, body_st)
+                                    .Styled { text: stxt, fmt } => {
+                                        draw_styled_token(
+                                            mut v,
+                                            "ln_${li}_${wi}",
+                                            stxt,
+                                            fmt,
+                                            body_st,
+                                            italic_st,
+                                            bold_st,
+                                            bold_italic_st,
+                                            strike_st,
+                                            code_pill_st,
+                                            code_txt_st,
+                                        )
+                                    }
+                                    .Emoji(sym) => {
+                                        match emoji_images.get_view(sym) {
+                                            .Some(img_id) => v.image("em_${li}_${wi}", ui.Size { w: em_sz, h: em_sz }, img_id)
+                                            .None => v.text("em_${li}_${wi}", sym, body_st)
+                                        }
+                                    }
+                                    .Mention { label, target } => {
+                                        draw_mention_pill(mut v, "mn_${li}_${wi}", label, target == self_id, p)
+                                    }
                                 }
                             } else {
-                                .None
-                            }
-                            match wl_single {
-                                .Some(t) => v.text("ln_${li}_${wi}", t, body_st)
-                                .None => {
-                                    v.row("rl_${li}_${wi}", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
-                                        let si: u64 = 0
-                                        for tok in wl.tokens {
-                                            match tok {
-                                                .Text(t) => v.text("seg_$si", t, body_st)
-                                                .Emoji(sym) => {
-                                                    match emoji_images.get_view(sym) {
-                                                        .Some(img_id) => v.image("em_$si", ui.Size { w: em_sz, h: em_sz }, img_id)
-                                                        .None => v.text("em_$si", sym, body_st)
-                                                    }
-                                                }
-                                                .Mention { label, target } => {
-                                                    draw_mention_pill(mut v, "mn_$si", label, target == self_id, p)
+                                v.row("rl_${li}_${wi}", ui.Box { w: .Hug, align: .Center, gap: 4.0 }) { mut v =>
+                                    let si: u64 = 0
+                                    for tok in wl.tokens {
+                                        match tok {
+                                            .Text(t) => v.text("seg_$si", t, body_st)
+                                            .Styled { text: stxt, fmt } => {
+                                                draw_styled_token(
+                                                    mut v,
+                                                    "seg_$si",
+                                                    stxt,
+                                                    fmt,
+                                                    body_st,
+                                                    italic_st,
+                                                    bold_st,
+                                                    bold_italic_st,
+                                                    strike_st,
+                                                    code_pill_st,
+                                                    code_txt_st,
+                                                )
+                                            }
+                                            .Emoji(sym) => {
+                                                match emoji_images.get_view(sym) {
+                                                    .Some(img_id) => v.image("em_$si", ui.Size { w: em_sz, h: em_sz }, img_id)
+                                                    .None => v.text("em_$si", sym, body_st)
                                                 }
                                             }
-                                            si += 1
+                                            .Mention { label, target } => {
+                                                draw_mention_pill(mut v, "mn_$si", label, target == self_id, p)
+                                            }
                                         }
+                                        si += 1
                                     }
                                 }
                             }
@@ -812,6 +877,162 @@ fn draw_rich_text(
                 }
             }
             li += 1
+        }
+    }
+}
+
+fn draw_rich_text(
+    mut v: ui.View<Msg>,
+    key: str,
+    text: str,
+    room: matrix_core.RoomState,
+    self_id: str,
+    emoji_images: Map<str, ui.ImageId>,
+    body_st: ui.StyleId,
+    font_pt: f32,
+    jumbo: bool,
+    p: BloodPalette,
+) {
+    let italic_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font.sized(font_pt, FACE_ITALIC)
+    })
+    let bold_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font.sized(font_pt, ui.FACE_BOLD)
+    })
+    let bold_italic_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font.sized(font_pt, FACE_BOLD_ITALIC)
+    })
+    let strike_st = v.style(ui.Style {
+        color: .Some(p.ash_muted)
+        opacity: 0.72
+        font: ui.Font { size_pt: font_pt }
+    })
+    let code_pill_st = v.style(ui.Style {
+        bg: .Some(p.chip_bg)
+        border: .Some(p.border)
+        border_w: 1.0
+        radius: 4.0
+        pad: ui.Insets.xy(5.0, 1.0)
+    })
+    let code_txt_st = v.style(ui.Style {
+        color: .Some(p.scarlet_text)
+        font: ui.Font.sized(if font_pt > 1.0 { font_pt - 1.0 } else { font_pt }, ui.FACE_MONO)
+    })
+    let code_blk_st = v.style(ui.Style {
+        bg: .Some(p.surface)
+        border: .Some(p.border_accent)
+        border_w: 1.0
+        radius: 6.0
+        pad: ui.Insets.xy(10.0, 7.0)
+    })
+    let code_blk_txt_st = v.style(ui.Style {
+        color: .Some(p.bone_text)
+        font: ui.Font.sized(if font_pt > 1.0 { font_pt - 1.0 } else { font_pt }, ui.FACE_MONO)
+    })
+    let quote_box_st = v.style(ui.Style {
+        bg: .Some(p.surface_selected)
+        radius: 5.0
+        pad: ui.Insets.xy(10.0, 5.0)
+    })
+    let quote_bar_st = v.style(ui.Style {
+        bg: .Some(p.crimson)
+        radius: 2.0
+    })
+
+    let blocks = split_markdown_blocks(text)
+    if blocks.len() == 1 {
+        match blocks[0] {
+            .Paragraph(ptxt) => {
+                draw_rich_lines(
+                    mut v,
+                    key,
+                    ptxt,
+                    room,
+                    self_id,
+                    emoji_images,
+                    body_st,
+                    italic_st,
+                    bold_st,
+                    bold_italic_st,
+                    strike_st,
+                    code_pill_st,
+                    code_txt_st,
+                    font_pt,
+                    jumbo,
+                    p,
+                )
+                return
+            }
+            _ => ()
+        }
+    }
+
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        let bi: u64 = 0
+        for blk in blocks {
+            match blk {
+                .Paragraph(ptxt) => {
+                    draw_rich_lines(
+                        mut v,
+                        "blk_$bi",
+                        ptxt,
+                        room,
+                        self_id,
+                        emoji_images,
+                        body_st,
+                        italic_st,
+                        bold_st,
+                        bold_italic_st,
+                        strike_st,
+                        code_pill_st,
+                        code_txt_st,
+                        font_pt,
+                        jumbo,
+                        p,
+                    )
+                }
+                .Quote(qtxt) => {
+                    v.row("blk_$bi", ui.Box { w: .Fill, align: .Start, gap: 8.0, style: quote_box_st }) { mut v =>
+                        v.rect("qbar", ui.Box { w: .Fixed { pt: 3.0 }, h: .Fill, style: quote_bar_st })
+                        draw_rich_lines(
+                            mut v,
+                            "qbody",
+                            qtxt,
+                            room,
+                            self_id,
+                            emoji_images,
+                            body_st,
+                            italic_st,
+                            bold_st,
+                            bold_italic_st,
+                            strike_st,
+                            code_pill_st,
+                            code_txt_st,
+                            font_pt,
+                            false,
+                            p,
+                        )
+                    }
+                }
+                .CodeBlock(ctxt) => {
+                    v.col("blk_$bi", ui.Box { w: .Fill, gap: 2.0, style: code_blk_st }) { mut v =>
+                        let clines = ctxt.split("\n")
+                        let ci: u64 = 0
+                        for cl in clines {
+                            if cl.is_empty() {
+                                v.spacer("csp_$ci", ui.Sizing.Fixed { pt: 1.0 }, ui.Sizing.Fixed { pt: 10.0 })
+                            } else {
+                                v.text("cl_$ci", cl, code_blk_txt_st)
+                            }
+                            ci += 1
+                        }
+                    }
+                }
+            }
+            bi += 1
         }
     }
 }
@@ -936,7 +1157,7 @@ fn draw_message_body_content(
             v.text("body", ev.body, body_st)
         }
     } else {
-        let clean_body = strip_reply_fallback(ev.body, ev.reply_to_event_id.is_some())
+        let clean_body = message_markdown_source(ev)
         let jumbo = is_jumbo_emoji_message(clean_body)
         draw_rich_text(mut v, "body", clean_body, room, self_id, emoji_images, body_st, 14.0, jumbo, p)
     }
