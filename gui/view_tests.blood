@@ -437,9 +437,22 @@ test "composer attach button, preview strip, remove button, and send work headle
     // Click + Attach fallback button in composer_bar
     let w0 = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w0.step_with(s, mut sh, ui.OutlineText {}, draw)
-    let attach_btn = ui.key("chat_root").child("main_pane").child("composer_bar").child("attach_btn")
+    let bar = ui.key("chat_root").child("main_pane").child("composer_bar")
+    let attach_btn = bar.child("attach_btn")
+    let composer_id = bar.child("composer")
+    let send_id = bar.child("send_btn")
     let tip_id = ui.key("chat_root").child("main_pane").child("composer_hint_row").child("attach_tooltip")
     assert w0.rect_of(tip_id).is_none()
+
+    // Exact height parity across attach, composer field, and Send button
+    match (w0.rect_of(attach_btn), w0.rect_of(composer_id), w0.rect_of(send_id)) {
+        (.Some(ra), .Some(rc), .Some(rs)) => {
+            assert ra.h == 36.0
+            assert rc.h == 36.0
+            assert rs.h == 36.0
+        }
+        _ => assert false
+    }
 
     // Hovering attach_btn shows the "Attach" tooltip
     match w0.rect_of(attach_btn) {
@@ -452,10 +465,18 @@ test "composer attach button, preview strip, remove button, and send work headle
     }
     w0.input_with(mut s, .Activate { id: attach_btn }, draw, noop_on)
 
-    // Also render with uploaded paperclip icon image
+    // Also render with uploaded paperclip icon image and check height parity
     s.emoji_images.insert("📎", ui.ImageId.none())
     let w_clip = ui.Scene.open<Msg>(512, 1200.0, 760.0)
     let _ = w_clip.step_with(s, mut sh, ui.OutlineText {}, draw)
+    match (w_clip.rect_of(attach_btn), w_clip.rect_of(composer_id), w_clip.rect_of(send_id)) {
+        (.Some(ra), .Some(rc), .Some(rs)) => {
+            assert ra.h == 36.0
+            assert rc.h == 36.0
+            assert rs.h == 36.0
+        }
+        _ => assert false
+    }
     match w_clip.rect_of(attach_btn) {
         .Some(r) => {
             w_clip.input_with(mut s, .Move { x: r.x + r.w * 0.5, y: r.y + r.h * 0.5 }, draw, noop_on)

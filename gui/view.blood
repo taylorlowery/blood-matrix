@@ -1199,7 +1199,16 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
         radius: 6.0
         pad: ui.Insets.xy(10.0, 5.0)
     })
-    let send_st = blood_primary_btn_style(mut v, p, false)
+    let composer_send_st = v.style(ui.Style {
+        bg: .Some(p.crimson)
+        hover_bg: .Some(p.crimson_hover)
+        pressed_bg: .Some(p.crimson_pressed)
+        color: .Some(p.bone_text)
+        radius: 8.0
+        pad: ui.Insets.xy(16.0, 0.0)
+        text_align: .Some(.Center)
+        font: ui.Font { size_pt: 13.0 }
+    })
     let ghost_st = blood_ghost_btn_style(mut v, p)
     let subtle_st = blood_subtle_btn_style(mut v, p)
 
@@ -1331,33 +1340,33 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                         }
 
                         let attach_icon_st = v.style(ui.Style {
-                            bg: .Some(p.chip_bg)
+                            bg: .Some(p.surface)
                             hover_bg: .Some(p.surface_selected)
                             pressed_bg: .Some(p.border_accent)
                             border: .Some(p.border_accent)
                             hover_border: .Some(p.crimson)
                             border_w: 1.0
-                            radius: 6.0
-                            pad: ui.Insets.xy(9.0, 7.0)
+                            radius: 8.0
                             color: .Some(p.bone_text)
-                            font: ui.Font { size_pt: 15.0 }
+                            text_align: .Some(.Center)
+                            font: ui.Font { size_pt: 16.0 }
                         })
 
                         v.row("composer_bar", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
                             match s.emoji_images.get_view("📎") {
                                 .Some(img_id) => {
-                                    v.row("attach_btn", ui.Box { w: .Hug, align: .Center, style: attach_icon_st }) { mut v =>
+                                    v.row("attach_btn", ui.Box { w: .Fixed { pt: 36.0 }, h: .Fixed { pt: 36.0 }, align: .Center, justify: .Center, style: attach_icon_st }) { mut v =>
                                         v.image("ico", ui.Size { w: 18.0, h: 18.0 }, img_id)
                                     }
                                     v.describe(0u8, "Attach")
                                     v.on_click(.RequestAttachFile)
                                 }
                                 .None => {
-                                    v.button_styled("attach_btn", "+", attach_icon_st, .RequestAttachFile)
+                                    v.button_box("attach_btn", "+", ui.Sizing.Fixed { pt: 36.0 }, ui.Sizing.Fixed { pt: 36.0 }, attach_icon_st, .RequestAttachFile)
                                     v.describe(0u8, "Attach")
                                 }
                             }
-                            v.field("composer", "Message", s.composer, ui.FieldSpec { style: field_st }) { move val =>
+                            v.field("composer", "Message", s.composer, ui.FieldSpec { h: ui.Sizing.Fixed { pt: 36.0 }, style: field_st }) { move val =>
                                 Msg.ComposerChanged(val)
                             }
                             attach_paste_shortcuts(mut v, .Composer)
@@ -1370,7 +1379,7 @@ fn draw_main_pane(s: AppState, mut v: ui.View<Msg>) {
                                     _ => "Send"
                                 }
                             }
-                            v.button_styled("send_btn", send_lbl, send_st, .SubmitComposer)
+                            v.button_box("send_btn", send_lbl, ui.Sizing.Hug, ui.Sizing.Fixed { pt: 36.0 }, composer_send_st, .SubmitComposer)
                         }
                     }
                 }
